@@ -52,7 +52,7 @@ Download APK in the releases tab for a quick mobile start.
    ```
 3. *(Linux only)* You may need system libraries:
    ```bash
-   sudo apt install libglib2.0-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libwebkitgtk-6.0-dev libssl-dev libwebkit2gtk-4.1-dev
+   sudo apt install libglib2.0-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libwebkitgtk-6.0-dev libssl-dev libwebkit2gtk-4.1-dev libonnxruntime-dev
    ```
 
 ### 4. Android Compilation (Optional)
@@ -76,10 +76,7 @@ pnpm tauri android build
 
 ### 5. Running AI Helpers
 * **Whisper ASR (Speech-to-Text):** Run `docker compose up` inside the `whisper/` directory.
-* **Qwen3 TTS (Text-to-Speech):** 
-  ```bash
-  uv run qwen_tts/cli/openai_server.py --port 5050 --checkpoint Qwen3-TTS-12Hz-0.6B-CustomVoice/ --no-flash-attn
-  ```
+* **Supertonic TTS (Text-to-Speech):** Runs completely on-device across both Desktop and Mobile via ONNX Runtime — download the `supertonic-3` voice models directly in **Settings → On-Device Voice Engine (Supertonic TTS)**.
 
 ---
 

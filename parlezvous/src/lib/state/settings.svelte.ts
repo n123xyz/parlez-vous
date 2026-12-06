@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 
 export const settingsState = $state({
     targetLanguage: 'Korean',
-    ttsServerUrl: 'http://localhost:5050/v1/audio/speech',
+    ttsServerUrl: 'supertonic',
     asrServerUrl: 'http://localhost:8000/v1/audio/transcriptions',
     ollamaServerUrl: 'http://localhost:11434',
     embeddingModel: 'nomic-embed-text-v2-moe:latest',

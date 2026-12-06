@@ -3,7 +3,9 @@
     import { languageSpeedrunState, initLanguageQueue, popLanguagePuzzle, stopLanguageQueue } from '$lib/state/languageSpeedrun.svelte';
 </script>
 
-<SpeedrunGame 
+<SpeedrunGame
+    title="Speedrun Dash"
+    subtitle="Build combos, beat the speed bonus bar, and sharpen instant recall."
     store={languageSpeedrunState}
     initQueue={initLanguageQueue}
     popPuzzle={popLanguagePuzzle}

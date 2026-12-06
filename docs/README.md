@@ -21,7 +21,7 @@ Learn about the dual-process architecture combining a Rust Tauri backend with a 
 Detailed functional details of core modules including the Spaced Repetition System (SRS) algorithm, AI-guided Journaling & Grading, interactive 3D VRM Avatar, and ONNX-based Hangul Handwriting Canvas.
 
 ### 3. [Installation & Setup](file:///home/user/Documents/lang/parlezvous/docs/installation.md)
-Complete guide to building and running the Tauri desktop app, generating the Android APK package, and deploying helper containers like Whisper ASR and Qwen3-TTS.
+Complete guide to building and running the Tauri desktop app, generating the Android APK package, setting up on-device Supertonic TTS, and deploying Whisper ASR.
 
 ### 4. [Development Guide](file:///home/user/Documents/lang/parlezvous/docs/development.md)
 Guidelines for extending the application, updating the database schema, modifying the learning curriculum, and training or exporting the Hangul Jamo CNN model using the PyTorch-to-ONNX pipeline.

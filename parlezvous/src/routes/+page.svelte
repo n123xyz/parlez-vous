@@ -3,534 +3,628 @@
     import { invoke } from '@tauri-apps/api/core';
     import { settingsState } from '$lib/state/settings.svelte.ts';
     import { ollamaState } from '$lib/state/ollama.svelte.ts';
-    import { 
-        BookOpen, 
-        Layers, 
-        Brain, 
-        Calendar, 
-        PenTool, 
-        Code2, 
-        Gamepad2, 
-        Bot, 
-        MapPin, 
-        Eye, 
-        BarChart2, 
-        Settings, 
-        ArrowRight, 
-        Sparkles, 
-        Clock, 
-        CheckCircle2, 
+    import {
+        progressState,
+        getTodayXp,
+        getDailyQuests,
+        getLevelInfo,
+        awardXP,
+        syncJournalDates
+    } from '$lib/state/progress.svelte.ts';
+    import {
+        getLanguageMeta,
+        getTimeGreeting,
+        getPhraseOfTheDay,
+        getStarterVocab
+    } from '$lib/data/languageContent';
+    import { ROLEPLAY_SCENARIOS } from '$lib/roleplay';
+    import { playSmartTTS } from '$lib/tts';
+    import { playTap, playWrong } from '$lib/services/sound';
+    import {
+        BookOpen,
+        Layers,
+        Brain,
+        Calendar,
+        PenTool,
+        Code2,
+        Gamepad2,
+        Bot,
+        Map,
+        Eye,
+        BarChart3,
+        ArrowRight,
+        Sparkles,
         Flame,
-        Coffee,
-        Utensils,
-        ShoppingBag
+        Volume2,
+        RefreshCw,
+        CheckCircle2,
+        Trophy,
+        Zap,
+        Clock
     } from 'lucide-svelte';
 
-    interface UserProfile {
-        skill_level: string;
-        tier: number;
-        active_seconds: number;
-    }
-
-    interface Curriculum {
-        active_seconds: number;
-    }
-
     let activeSeconds = $state(0);
-    let userTier = $state(1);
+    let vocabCount = $state(0);
+    let phraseOffset = $state(0);
+
+    // Quick Warmup Micro-Quiz state right on Home!
+    let quickIndex = $state(0);
+    let quickSelected = $state<string | null>(null);
+    let quickFeedback = $state<'idle' | 'correct' | 'wrong'>('idle');
+    let quickStreak = $state(0);
+
+    let langMeta = $derived(getLanguageMeta(settingsState.targetLanguage));
+    let greeting = $derived(getTimeGreeting(settingsState.targetLanguage));
+    let phrase = $derived(getPhraseOfTheDay(settingsState.targetLanguage, phraseOffset));
+    let todayXp = $derived(getTodayXp());
+    let dailyPct = $derived(Math.min(100, Math.round((todayXp / Math.max(1, progressState.dailyGoal)) * 100)));
+    let levelInfo = $derived(getLevelInfo(progressState.totalXp));
+    let dailyQuests = $derived(getDailyQuests());
+    let completedQuests = $derived(dailyQuests.filter((q) => q.completed).length);
 
     let activeHours = $derived(Math.floor(activeSeconds / 3600));
     let activeMinutes = $derived(Math.floor((activeSeconds % 3600) / 60));
 
+    // SVG Ring Geometry
+    const ringRadius = 42;
+    const ringCircumference = 2 * Math.PI * ringRadius;
+    let ringOffset = $derived(ringCircumference - (dailyPct / 100) * ringCircumference);
+
+    // Quick Micro-Quiz derived card
+    let starterDeck = $derived(getStarterVocab(settingsState.targetLanguage));
+    let quickCard = $derived(starterDeck[quickIndex % Math.max(1, starterDeck.length)]);
+    let quickOptions = $derived.by(() => {
+        if (!quickCard || starterDeck.length < 4) return [];
+        const idx = quickIndex % starterDeck.length;
+        const others: string[] = [];
+        for (let step = 1; step < starterDeck.length && others.length < 3; step++) {
+            const candidate = starterDeck[(idx + step * 3) % starterDeck.length];
+            if (candidate.native_text !== quickCard.native_text && !others.includes(candidate.native_text)) {
+                others.push(candidate.native_text);
+            }
+        }
+        const combined = [quickCard.native_text, ...others];
+        // Deterministic rotation based on quickIndex so options don't jump during render
+        const shift = (quickIndex * 2 + 1) % combined.length;
+        return [...combined.slice(shift), ...combined.slice(0, shift)];
+    });
+
+    function answerQuickQuiz(option: string) {
+        if (quickFeedback !== 'idle' || !quickCard) return;
+        quickSelected = option;
+        if (option === quickCard.native_text) {
+            quickFeedback = 'correct';
+            quickStreak++;
+            awardXP(10, 'flashcards', 'Quick Warmup');
+            setTimeout(() => {
+                quickIndex++;
+                quickSelected = null;
+                quickFeedback = 'idle';
+            }, 850);
+        } else {
+            quickFeedback = 'wrong';
+            quickStreak = 0;
+            playWrong();
+            setTimeout(() => {
+                quickSelected = null;
+                quickFeedback = 'idle';
+            }, 900);
+        }
+    }
+
     onMount(async () => {
         try {
-            const profile = await invoke<UserProfile>('get_profile');
-            if (profile) {
-                userTier = profile.tier || 1;
-                activeSeconds = profile.active_seconds || 0;
-            }
+            const profile = await invoke<{ active_seconds: number }>('get_profile');
+            if (profile?.active_seconds) activeSeconds = profile.active_seconds;
         } catch {
-            // Web fallback or if backend not running
+            // web fallback
         }
 
         try {
-            const lang = settingsState.targetLanguage;
-            if (lang) {
-                const curriculum = await invoke<Curriculum>('get_curriculum', { language: lang });
-                if (curriculum?.active_seconds) {
-                    activeSeconds = curriculum.active_seconds;
-                }
+            if (settingsState.targetLanguage) {
+                const curr = await invoke<{ active_seconds: number }>('get_curriculum', {
+                    language: settingsState.targetLanguage
+                });
+                if (curr?.active_seconds) activeSeconds = curr.active_seconds;
             }
         } catch {
-            // Web fallback
+            // web fallback
+        }
+
+        try {
+            const vocab = await invoke<any[]>('get_all_vocabulary');
+            vocabCount = vocab?.length || 0;
+        } catch {
+            vocabCount = 0;
+        }
+
+        try {
+            const entries = await invoke<{ date: string }[]>('get_journal_entries');
+            if (entries?.length) {
+                syncJournalDates(entries.map((e) => e.date));
+            }
+        } catch {
+            // web fallback
         }
     });
 
-    const practiceModules = [
-        {
-            title: 'Daily Journal',
-            description: 'Reflect on your day with AI grammar corrections, mood & weather prompts, and instant vocabulary extraction.',
-            href: '/journal',
-            icon: BookOpen,
-            badge: 'Core Practice',
-            color: 'from-amber-500/20 to-yellow-500/10 border-amber-500/30 text-amber-300',
-            iconColor: 'text-amber-400 bg-amber-400/10'
-        },
-        {
-            title: 'SRS Flashcards',
-            description: 'Spaced repetition decks generated automatically from your journal vocabulary to lock in long-term memory.',
-            href: '/flashcards',
-            icon: Layers,
-            badge: 'Memory Review',
-            color: 'from-emerald-500/20 to-teal-500/10 border-emerald-500/30 text-emerald-300',
-            iconColor: 'text-emerald-400 bg-emerald-400/10'
-        },
-        {
-            title: 'Verb Conjugator',
-            description: 'Master irregular and regular verb tenses across past, present, and future with interactive quiz drills.',
-            href: '/conjugator',
-            icon: Brain,
-            badge: 'Grammar Trainer',
-            color: 'from-sky-500/20 to-blue-500/10 border-sky-500/30 text-sky-300',
-            iconColor: 'text-sky-400 bg-sky-400/10'
-        }
-    ];
-
-    const interactiveModules = [
-        {
-            title: '3D Avatar & Roleplay',
-            description: 'Engage in immersive spoken roleplay with 3D personas: order coffee, dine at a bistro, or negotiate prices at a bazaar.',
-            href: '/avatar',
-            icon: Bot,
-            badge: 'Personas & Roleplay',
-            color: 'from-purple-500/20 to-violet-500/10 border-purple-500/30 text-purple-300',
-            iconColor: 'text-purple-400 bg-purple-400/10'
-        },
-        {
-            title: 'Visual Vision',
-            description: 'Capture or inspect real-world objects to uncover their names and descriptions in your target language.',
-            href: '/vision',
-            icon: Eye,
-            badge: 'Object Recognition',
-            color: 'from-rose-500/20 to-pink-500/10 border-rose-500/30 text-rose-300',
-            iconColor: 'text-rose-400 bg-rose-400/10'
-        },
-        {
-            title: 'Speedrun Dash',
-            description: 'Race against the clock in a high-intensity arcade word game designed to build rapid mental recall.',
-            href: '/language-game',
-            icon: Gamepad2,
-            badge: 'Arcade Game',
-            color: 'from-orange-500/20 to-amber-500/10 border-orange-500/30 text-orange-300',
-            iconColor: 'text-orange-400 bg-orange-400/10'
-        }
-    ];
-
-    const skillsModules = [
-        {
-            title: 'Alphabet & Canvas',
-            description: 'Master stroke order and character recognition through interactive handwriting drawing recognition.',
-            href: '/canvas',
-            icon: PenTool,
-            badge: 'Handwriting',
-            color: 'from-teal-500/20 to-emerald-500/10 border-teal-500/30 text-teal-300',
-            iconColor: 'text-teal-400 bg-teal-400/10'
-        },
-        {
-            title: 'Bilingual Coding',
-            description: 'Sharpen both programming and language skills with multilingual code challenges and syntax puzzles.',
-            href: '/coding',
-            icon: Code2,
-            badge: 'Polyglot Code',
-            color: 'from-indigo-500/20 to-cyan-500/10 border-indigo-500/30 text-indigo-300',
-            iconColor: 'text-indigo-400 bg-indigo-400/10'
-        },
-        {
-            title: 'World Dialect Map',
-            description: 'Explore regional dialects, accent variations, and cultural nuances across countries on a global map.',
-            href: '/map',
-            icon: MapPin,
-            badge: 'Cultural Context',
-            color: 'from-lime-500/20 to-green-500/10 border-lime-500/30 text-lime-300',
-            iconColor: 'text-lime-400 bg-lime-400/10'
-        }
-    ];
-
-    const trackingModules = [
-        {
-            title: 'Study Calendar',
-            description: 'Track daily study streaks, review scheduled practice sessions, and maintain continuous momentum.',
-            href: '/calendar',
-            icon: Calendar,
-            badge: 'Habits & Streaks',
-            color: 'from-yellow-500/20 to-amber-500/10 border-yellow-500/30 text-yellow-300',
-            iconColor: 'text-yellow-400 bg-yellow-400/10'
-        },
-        {
-            title: 'Learning Stats',
-            description: 'Detailed metrics on your study hours, tense accuracies, and vocabulary acquisition milestones.',
-            href: '/stats',
-            icon: BarChart2,
-            badge: 'Progress Analytics',
-            color: 'from-cyan-500/20 to-blue-500/10 border-cyan-500/30 text-cyan-300',
-            iconColor: 'text-cyan-400 bg-cyan-400/10'
-        },
-        {
-            title: 'App Settings',
-            description: 'Manage target language, Ollama and LiteRT AI models, voice styles, and reminder notifications.',
-            href: '/settings',
-            icon: Settings,
-            badge: 'Configuration',
-            color: 'from-zinc-500/20 to-zinc-700/10 border-zinc-500/30 text-zinc-300',
-            iconColor: 'text-zinc-300 bg-zinc-700/40'
-        }
-    ];
+    const featuredScenarios = ROLEPLAY_SCENARIOS.slice(0, 4);
 </script>
 
-<div class="min-h-full w-full bg-zinc-950 text-zinc-100 flex flex-col items-center justify-start p-4 md:p-8 lg:p-12 overflow-y-auto">
-    <div class="w-full max-w-6xl flex flex-col gap-10">
+<div class="min-h-full w-full p-4 md:p-8 lg:p-10">
+    <div class="w-full max-w-6xl mx-auto flex flex-col gap-7 pb-10">
 
-        <!-- Hero Header -->
-        <div class="relative overflow-hidden rounded-3xl border border-zinc-800 bg-gradient-to-br from-zinc-900 via-zinc-900/90 to-zinc-950 p-6 md:p-10 shadow-2xl">
-            <!-- Subtle background decorative glow -->
-            <div class="absolute -right-16 -top-16 w-80 h-80 rounded-full bg-yellow-400/10 blur-3xl pointer-events-none"></div>
-            <div class="absolute -left-16 -bottom-16 w-80 h-80 rounded-full bg-amber-500/10 blur-3xl pointer-events-none"></div>
+        <!-- HERO STUDIO HEADER -->
+        <section class="pv-card relative overflow-hidden rounded-3xl p-6 md:p-8">
+            <div class="absolute -right-24 -top-24 w-72 h-72 rounded-full bg-[var(--accent)]/10 blur-3xl pointer-events-none"></div>
+            <div class="absolute -left-20 -bottom-24 w-64 h-64 rounded-full bg-violet-500/10 blur-3xl pointer-events-none"></div>
 
-            <div class="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div class="flex flex-col gap-3 max-w-2xl">
+            <div class="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+                <div class="space-y-3 max-w-2xl">
                     <div class="flex flex-wrap items-center gap-2">
-                        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-yellow-400/10 text-yellow-300 border border-yellow-400/20">
-                            <Sparkles class="w-3.5 h-3.5" />
-                            AI-Powered Language Immersion
+                        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
+                            <span>{langMeta.flag}</span>
+                            <span>{settingsState.targetLanguage || 'French'} · {settingsState.skillLevel || 'Beginner'}</span>
                         </span>
-                        
+
+                        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--bg-subtle)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
+                            <Trophy class="w-3.5 h-3.5 text-[var(--accent)]" />
+                            Lvl {levelInfo.level} · {levelInfo.title}
+                        </span>
+
                         {#if ollamaState.isHealthy}
-                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                                AI Engine Connected
+                            <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--mint-soft)] text-[var(--mint)]">
+                                <span class="w-1.5 h-1.5 rounded-full bg-[var(--mint)] animate-pulse"></span>
+                                AI Ready
                             </span>
                         {:else}
-                            <a href="/settings" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-zinc-800 text-zinc-400 border border-zinc-700 hover:text-yellow-200 transition-colors">
+                            <a
+                                href="/settings"
+                                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--accent)] border border-[var(--border-subtle)] transition-colors"
+                            >
                                 <span class="w-1.5 h-1.5 rounded-full bg-zinc-500"></span>
-                                Local AI Offline • Configure
+                                Offline Mode · Configure AI
                             </a>
                         {/if}
                     </div>
 
-                    <h1 class="text-3xl md:text-5xl font-extrabold tracking-tight text-zinc-100">
-                        Welcome to <span class="text-yellow-200 drop-shadow-[0_0_20px_rgba(253,253,150,0.3)]">Parlez-Vous</span>
+                    <h1 class="font-display text-3xl sm:text-4xl md:text-5xl font-bold tracking-tight text-[var(--text-primary)] leading-[1.1]">
+                        {greeting.target}
                     </h1>
-
-                    <p class="text-zinc-400 text-base md:text-lg leading-relaxed">
-                        Practice speaking, writing, and vocabulary acquisition through interactive AI immersion, spaced repetition, and real-time feedback.
+                    <p class="text-[var(--text-secondary)] text-sm sm:text-base max-w-xl leading-relaxed">
+                        {greeting.period}. Pick up a 2-minute flashcard warmup, step into a live café roleplay, or keep your streak glowing.
                     </p>
-                </div>
 
-                <!-- Learning Focus & Quick Actions -->
-                <div class="flex flex-col sm:flex-row md:flex-col gap-3 shrink-0">
-                    <div class="bg-zinc-950/80 border border-zinc-800/80 rounded-2xl p-4 flex items-center justify-between gap-4 backdrop-blur-sm">
-                        <div class="flex items-center gap-3">
-                            <div class="w-10 h-10 rounded-xl bg-yellow-200/10 border border-yellow-200/20 flex items-center justify-center text-yellow-300 font-bold text-lg">
-                                {settingsState.targetLanguage ? settingsState.targetLanguage[0] : '🌐'}
-                            </div>
-                            <div class="flex flex-col">
-                                <span class="text-xs text-zinc-400 uppercase tracking-wider font-semibold">Target Language</span>
-                                <span class="text-base font-bold text-zinc-100">{settingsState.targetLanguage || 'Language'}</span>
-                            </div>
-                        </div>
-
-                        <div class="px-2.5 py-1 rounded-lg bg-zinc-800/90 text-xs font-medium text-zinc-300 border border-zinc-700">
-                            {settingsState.skillLevel || 'Beginner'}
-                        </div>
-                    </div>
-
-                    <div class="flex items-center gap-2">
-                        <a 
-                            href="/journal" 
-                            class="flex-1 inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-bold bg-yellow-200 hover:bg-yellow-300 text-zinc-950 shadow-[0_0_15px_rgba(253,253,150,0.3)] transition-all hover:scale-[1.02] active:scale-[0.98] text-sm md:text-base"
+                    <div class="flex flex-wrap items-center gap-3 pt-2">
+                        <a
+                            href="/flashcards"
+                            onclick={() => playTap()}
+                            class="pv-btn-primary inline-flex items-center gap-2 px-5 py-3 rounded-2xl text-sm"
                         >
-                            <BookOpen class="w-4 h-4" />
-                            <span>Daily Journal</span>
+                            <Sparkles class="w-4 h-4" />
+                            <span>Start 2-Min Warmup</span>
                             <ArrowRight class="w-4 h-4" />
                         </a>
 
-                        <a 
-                            href="/flashcards" 
-                            class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 transition-colors text-sm md:text-base"
-                            title="Flashcards"
+                        <a
+                            href="/avatar"
+                            onclick={() => playTap()}
+                            class="pv-btn-secondary inline-flex items-center gap-2 px-4 py-3 rounded-2xl text-sm"
                         >
-                            <Layers class="w-4 h-4" />
-                            <span class="hidden sm:inline">Flashcards</span>
+                            <Bot class="w-4 h-4 text-[var(--violet)]" />
+                            <span>Live Roleplay</span>
+                        </a>
+
+                        <a
+                            href="/journal"
+                            onclick={() => playTap()}
+                            class="pv-btn-secondary inline-flex items-center gap-2 px-4 py-3 rounded-2xl text-sm"
+                        >
+                            <BookOpen class="w-4 h-4 text-[var(--accent)]" />
+                            <span>Daily Journal</span>
                         </a>
                     </div>
                 </div>
+
+                <!-- Circular Daily XP & Streak Widget -->
+                <div class="flex items-center gap-5 bg-[var(--bg-elevated)]/80 border border-[var(--border-subtle)] rounded-3xl p-5 shrink-0 self-start lg:self-center">
+                    <div class="relative w-24 h-24 flex items-center justify-center shrink-0">
+                        <svg class="w-24 h-24 -rotate-90" viewBox="0 0 100 100">
+                            <circle
+                                cx="50"
+                                cy="50"
+                                r={ringRadius}
+                                fill="none"
+                                stroke="var(--border-subtle)"
+                                stroke-width="8"
+                            />
+                            <circle
+                                cx="50"
+                                cy="50"
+                                r={ringRadius}
+                                fill="none"
+                                stroke="var(--accent)"
+                                stroke-width="8"
+                                stroke-linecap="round"
+                                stroke-dasharray={ringCircumference}
+                                stroke-dashoffset={ringOffset}
+                                class="transition-all duration-700"
+                            />
+                        </svg>
+                        <div class="absolute inset-0 flex flex-col items-center justify-center text-center">
+                            <span class="text-xl font-extrabold text-[var(--text-primary)] tabular-nums leading-none">
+                                {dailyPct}%
+                            </span>
+                            <span class="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] mt-1">
+                                Goal
+                            </span>
+                        </div>
+                    </div>
+
+                    <div class="space-y-2.5 min-w-[130px]">
+                        <div>
+                            <div class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Today's XP</div>
+                            <div class="text-2xl font-extrabold text-[var(--accent)] tabular-nums leading-tight">
+                                {todayXp} <span class="text-xs font-semibold text-[var(--text-muted)]">/ {progressState.dailyGoal}</span>
+                            </div>
+                        </div>
+
+                        <div class="flex items-center gap-3 pt-1 border-t border-[var(--border-subtle)]">
+                            <div class="flex items-center gap-1.5">
+                                <Flame class="w-4 h-4 text-orange-400 {progressState.streak > 0 ? 'pv-flame fill-orange-400/30' : ''}" />
+                                <span class="text-sm font-extrabold text-[var(--text-primary)]">{progressState.streak}d</span>
+                            </div>
+                            <span class="text-[var(--border-strong)]">·</span>
+                            <div class="flex items-center gap-1 text-xs font-semibold text-[var(--text-secondary)]">
+                                <Clock class="w-3.5 h-3.5 text-[var(--sky)]" />
+                                <span>{activeHours}h {activeMinutes}m</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ROW 2: INSTANT WARMUP + PHRASE OF THE DAY + DAILY QUESTS -->
+        <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <!-- Instant 10-Second Micro-Quiz -->
+            <div class="lg:col-span-5 pv-card rounded-3xl p-6 flex flex-col justify-between gap-4">
+                <div class="flex items-center justify-between">
+                    <div class="flex items-center gap-2">
+                        <span class="w-8 h-8 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+                            <Zap class="w-4 h-4 fill-current" />
+                        </span>
+                        <div>
+                            <h2 class="text-sm font-extrabold text-[var(--text-primary)]">Instant Warmup</h2>
+                            <p class="text-[11px] text-[var(--text-muted)]">Tap the meaning · +10 XP each</p>
+                        </div>
+                    </div>
+                    {#if quickStreak > 0}
+                        <span class="px-2.5 py-1 rounded-full text-xs font-extrabold bg-orange-500/15 text-orange-400">
+                            🔥 {quickStreak}x
+                        </span>
+                    {/if}
+                </div>
+
+                {#if quickCard}
+                    <div class="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] p-5 text-center relative">
+                        <button
+                            type="button"
+                            onclick={() => playSmartTTS(quickCard.target_text, settingsState.ttsServerUrl, undefined, langMeta.code)}
+                            class="absolute top-3 right-3 p-2 rounded-xl bg-[var(--bg-surface)] hover:text-[var(--accent)] text-[var(--text-secondary)] border border-[var(--border-subtle)] transition-colors"
+                            title="Listen"
+                        >
+                            <Volume2 class="w-4 h-4" />
+                        </button>
+                        <div class="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)] mb-1">
+                            {quickCard.category}
+                        </div>
+                        <div class="font-display text-2xl sm:text-3xl font-bold text-[var(--text-primary)]">
+                            {quickCard.target_text}
+                        </div>
+                        {#if quickCard.romanization}
+                            <div class="text-xs font-mono-code text-[var(--accent)] mt-1">
+                                {quickCard.romanization}
+                            </div>
+                        {/if}
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {#each quickOptions as opt}
+                            {@const isSelected = quickSelected === opt}
+                            {@const isRight = opt === quickCard.native_text}
+                            <button
+                                type="button"
+                                onclick={() => answerQuickQuiz(opt)}
+                                class="px-3.5 py-3 rounded-2xl text-xs sm:text-sm font-semibold text-left border transition-all {isSelected && quickFeedback === 'correct'
+                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 success-pulse'
+                                    : isSelected && quickFeedback === 'wrong'
+                                        ? 'bg-rose-500/20 border-rose-400 text-rose-300 pv-shake'
+                                        : quickFeedback !== 'idle' && isRight
+                                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                            : 'bg-[var(--bg-elevated)]/60 border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--bg-surface-hover)]'}"
+                            >
+                                {opt}
+                            </button>
+                        {/each}
+                    </div>
+                {/if}
             </div>
 
-            <!-- Learning Quick Stats Strip -->
-            <div class="mt-8 pt-6 border-t border-zinc-800/80 grid grid-cols-2 md:grid-cols-4 gap-4 text-center md:text-left">
-                <div class="flex flex-col">
-                    <span class="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center justify-center md:justify-start gap-1.5">
-                        <Clock class="w-3.5 h-3.5 text-yellow-300" />
-                        Study Time
+            <!-- Phrase of the Day -->
+            <div class="lg:col-span-4 pv-card rounded-3xl p-6 flex flex-col justify-between gap-4 relative overflow-hidden">
+                <div class="absolute right-0 bottom-0 w-40 h-40 rounded-full bg-[var(--accent)]/6 blur-2xl pointer-events-none"></div>
+                <div class="flex items-center justify-between">
+                    <span class="text-[11px] font-bold uppercase tracking-[0.16em] text-[var(--accent)]">
+                        Phrase of the Day · {phrase.category}
                     </span>
-                    <span class="text-xl font-bold text-zinc-200 mt-0.5">
-                        {activeHours}h {activeMinutes}m
-                    </span>
+                    <div class="flex items-center gap-1.5">
+                        <button
+                            type="button"
+                            onclick={() => playSmartTTS(phrase.target, settingsState.ttsServerUrl, undefined, langMeta.code)}
+                            class="p-2 rounded-xl bg-[var(--bg-elevated)] hover:text-[var(--accent)] text-[var(--text-secondary)] border border-[var(--border-subtle)] transition-colors"
+                            title="Listen to phrase"
+                        >
+                            <Volume2 class="w-4 h-4" />
+                        </button>
+                        <button
+                            type="button"
+                            onclick={() => { playTap(); phraseOffset++; }}
+                            class="p-2 rounded-xl bg-[var(--bg-elevated)] hover:text-[var(--accent)] text-[var(--text-secondary)] border border-[var(--border-subtle)] transition-colors"
+                            title="Another phrase"
+                        >
+                            <RefreshCw class="w-4 h-4" />
+                        </button>
+                    </div>
                 </div>
 
-                <div class="flex flex-col">
-                    <span class="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center justify-center md:justify-start gap-1.5">
-                        <Flame class="w-3.5 h-3.5 text-orange-400" />
-                        Current Tier
-                    </span>
-                    <span class="text-xl font-bold text-zinc-200 mt-0.5">
-                        Tier {userTier}
-                    </span>
+                <div class="space-y-2.5 my-1">
+                    <p class="font-display text-2xl font-bold text-[var(--text-primary)] leading-snug">
+                        “{phrase.target}”
+                    </p>
+                    {#if phrase.romanization}
+                        <p class="text-xs font-mono-code text-[var(--accent)]">{phrase.romanization}</p>
+                    {/if}
+                    <p class="text-sm font-semibold text-[var(--text-secondary)]">
+                        {phrase.native}
+                    </p>
                 </div>
 
-                <div class="flex flex-col">
-                    <span class="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center justify-center md:justify-start gap-1.5">
-                        <Bot class="w-3.5 h-3.5 text-purple-400" />
-                        Active Model
-                    </span>
-                    <span class="text-sm font-semibold text-zinc-300 truncate mt-1" title={settingsState.activeModel}>
-                        {settingsState.activeModel || 'Auto'}
-                    </span>
-                </div>
-
-                <div class="flex flex-col">
-                    <span class="text-xs text-zinc-500 font-medium uppercase tracking-wider flex items-center justify-center md:justify-start gap-1.5">
-                        <CheckCircle2 class="w-3.5 h-3.5 text-emerald-400" />
-                        Status
-                    </span>
-                    <span class="text-sm font-semibold text-zinc-300 mt-1">
-                        Ready to Learn
-                    </span>
+                <div class="p-3.5 rounded-2xl bg-[var(--bg-elevated)]/80 border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] leading-relaxed">
+                    <strong class="text-[var(--text-primary)]">Cultural note:</strong> {phrase.note}
                 </div>
             </div>
-        </div>
 
-        <!-- Section 1: Daily Practice & Core Fluency -->
-        <div class="flex flex-col gap-4">
+            <!-- Daily Quests -->
+            <div class="lg:col-span-3 pv-card rounded-3xl p-6 flex flex-col justify-between gap-4">
+                <div class="flex items-center justify-between">
+                    <h2 class="text-sm font-extrabold text-[var(--text-primary)]">Daily Quests</h2>
+                    <span class="text-xs font-bold text-[var(--accent)]">{completedQuests}/{dailyQuests.length}</span>
+                </div>
+
+                <div class="space-y-3 flex-1">
+                    {#each dailyQuests as quest}
+                        {@const pct = Math.min(100, Math.round((quest.progress / quest.target) * 100))}
+                        <a
+                            href={quest.href}
+                            onclick={() => playTap()}
+                            class="block p-3 rounded-2xl border transition-all {quest.completed
+                                ? 'bg-[var(--mint-soft)] border-emerald-500/30'
+                                : 'bg-[var(--bg-elevated)]/60 border-[var(--border-subtle)] hover:border-[var(--accent-border)]'}"
+                        >
+                            <div class="flex items-center justify-between gap-2 mb-1">
+                                <span class="text-xs font-bold text-[var(--text-primary)] flex items-center gap-1.5">
+                                    {#if quest.completed}
+                                        <CheckCircle2 class="w-3.5 h-3.5 text-[var(--mint)] shrink-0" />
+                                    {/if}
+                                    {quest.title}
+                                </span>
+                                <span class="text-[11px] font-extrabold text-[var(--accent)] shrink-0">+{quest.xpReward} XP</span>
+                            </div>
+                            <p class="text-[11px] text-[var(--text-muted)] mb-2">{quest.description}</p>
+                            <div class="w-full h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                                <div
+                                    class="h-full rounded-full transition-all duration-500 {quest.completed ? 'bg-emerald-400' : 'bg-[var(--accent)]'}"
+                                    style="width: {pct}%"
+                                ></div>
+                            </div>
+                        </a>
+                    {/each}
+                </div>
+            </div>
+        </section>
+
+        <!-- ROW 3: LIVE ROLEPLAY SCENARIOS -->
+        <section class="space-y-3.5">
             <div class="flex items-center justify-between">
                 <div>
-                    <h2 class="text-xl md:text-2xl font-bold text-zinc-100 flex items-center gap-2">
-                        <span class="w-2 h-6 rounded-full bg-yellow-300"></span>
-                        Daily Practice & Fluency
-                    </h2>
-                    <p class="text-zinc-400 text-sm mt-0.5">Essential core daily exercises to build habits and active retention.</p>
+                    <h2 class="font-display text-2xl font-bold text-[var(--text-primary)]">Step into a Scene</h2>
+                    <p class="text-xs sm:text-sm text-[var(--text-muted)]">Real-world conversations with 3D voiced personas and live grammar tips.</p>
                 </div>
+                <a
+                    href="/avatar"
+                    onclick={() => playTap()}
+                    class="text-xs font-bold text-[var(--accent)] hover:underline inline-flex items-center gap-1"
+                >
+                    <span>All Scenarios</span>
+                    <ArrowRight class="w-3.5 h-3.5" />
+                </a>
             </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {#each practiceModules as mod}
-                    {@const Icon = mod.icon}
-                    <a 
-                        href={mod.href}
-                        class="group relative overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 flex flex-col justify-between hover:border-zinc-700 hover:bg-zinc-800/50 hover:shadow-xl transition-all duration-200 hover:-translate-y-0.5"
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {#each featuredScenarios as scenario}
+                    <a
+                        href="/avatar?scenario={scenario.id}"
+                        onclick={() => playTap()}
+                        class="pv-card-interactive rounded-2xl p-5 flex flex-col justify-between gap-4 group"
                     >
-                        <div class="flex flex-col gap-4">
+                        <div class="space-y-3">
                             <div class="flex items-center justify-between">
-                                <div class="w-12 h-12 rounded-xl flex items-center justify-center {mod.iconColor}">
-                                    <Icon class="w-6 h-6" />
-                                </div>
-                                <span class="text-xs font-semibold px-2.5 py-1 rounded-full border {mod.color}">
-                                    {mod.badge}
+                                <span class="w-11 h-11 rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-center text-2xl">
+                                    {scenario.icon}
+                                </span>
+                                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
+                                    {scenario.difficulty}
                                 </span>
                             </div>
-
-                            <div class="flex flex-col gap-1.5">
-                                <h3 class="text-lg font-bold text-zinc-100 group-hover:text-yellow-200 transition-colors flex items-center gap-1.5">
-                                    {mod.title}
+                            <div>
+                                <h3 class="font-bold text-base text-[var(--text-primary)] group-hover:text-[var(--accent)] transition-colors">
+                                    {scenario.title}
                                 </h3>
-                                <p class="text-sm text-zinc-400 leading-relaxed">
-                                    {mod.description}
-                                </p>
+                                <p class="text-xs text-[var(--text-muted)] mt-0.5">{scenario.personaName} · {scenario.role}</p>
                             </div>
+                            <p class="text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed">
+                                {scenario.summary}
+                            </p>
                         </div>
 
-                        <div class="mt-6 pt-4 border-t border-zinc-800/80 flex items-center justify-between text-xs font-medium text-zinc-400 group-hover:text-yellow-200 transition-colors">
-                            <span>Open Activity</span>
-                            <ArrowRight class="w-4 h-4 transform group-hover:translate-x-1 transition-transform" />
+                        <div class="pt-3 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs font-bold text-[var(--text-muted)] group-hover:text-[var(--accent)] transition-colors">
+                            <span>Enter Scene</span>
+                            <ArrowRight class="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
                         </div>
                     </a>
                 {/each}
             </div>
-        </div>
+        </section>
 
-        <!-- Section 2: AI Companions & Interactive Learning -->
-        <div class="flex flex-col gap-4">
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                    <h2 class="text-xl md:text-2xl font-bold text-zinc-100 flex items-center gap-2">
-                        <span class="w-2 h-6 rounded-full bg-purple-400"></span>
-                        AI Companions & Gamified Immersion
-                    </h2>
-                    <p class="text-zinc-400 text-sm mt-0.5">Spoken conversational avatars, situational roleplays, object vision, and arcade challenges.</p>
-                </div>
-
-                <div class="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
-                    <span class="text-xs font-semibold text-zinc-500 uppercase tracking-wider hidden md:inline">Scenarios:</span>
-                    <a href="/avatar?scenario=ordering_coffee" class="px-2.5 py-1 rounded-lg bg-zinc-900/90 border border-zinc-800 hover:border-amber-500/40 text-xs font-medium text-amber-300 transition-colors flex items-center gap-1.5 shrink-0">
-                        <Coffee class="w-3.5 h-3.5" />
-                        <span>Café</span>
-                    </a>
-                    <a href="/avatar?scenario=ordering_food" class="px-2.5 py-1 rounded-lg bg-zinc-900/90 border border-zinc-800 hover:border-rose-500/40 text-xs font-medium text-rose-300 transition-colors flex items-center gap-1.5 shrink-0">
-                        <Utensils class="w-3.5 h-3.5" />
-                        <span>Bistro</span>
-                    </a>
-                    <a href="/avatar?scenario=market_negotiation" class="px-2.5 py-1 rounded-lg bg-zinc-900/90 border border-zinc-800 hover:border-emerald-500/40 text-xs font-medium text-emerald-300 transition-colors flex items-center gap-1.5 shrink-0">
-                        <ShoppingBag class="w-3.5 h-3.5" />
-                        <span>Market</span>
-                    </a>
-                </div>
+        <!-- ROW 4: COMPACT STUDIO BENTO -->
+        <section class="space-y-3.5">
+            <div>
+                <h2 class="font-display text-2xl font-bold text-[var(--text-primary)]">Your Learning Studio</h2>
+                <p class="text-xs sm:text-sm text-[var(--text-muted)]">Every drill, script, and insight in one calm workspace.</p>
             </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {#each interactiveModules as mod}
-                    {@const Icon = mod.icon}
-                    <a 
-                        href={mod.href}
-                        class="group relative overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 flex flex-col justify-between hover:border-zinc-700 hover:bg-zinc-800/50 hover:shadow-xl transition-all duration-200 hover:-translate-y-0.5"
-                    >
-                        <div class="flex flex-col gap-4">
-                            <div class="flex items-center justify-between">
-                                <div class="w-12 h-12 rounded-xl flex items-center justify-center {mod.iconColor}">
-                                    <Icon class="w-6 h-6" />
-                                </div>
-                                <span class="text-xs font-semibold px-2.5 py-1 rounded-full border {mod.color}">
-                                    {mod.badge}
-                                </span>
-                            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                <a href="/flashcards" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--mint-soft)] text-[var(--mint)] flex items-center justify-center">
+                            <Layers class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">{vocabCount || starterDeck.length} cards</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">3D Flashcards</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Flip deck, SRS ratings & speed quiz</p>
+                    </div>
+                </a>
 
-                            <div class="flex flex-col gap-1.5">
-                                <h3 class="text-lg font-bold text-zinc-100 group-hover:text-yellow-200 transition-colors flex items-center gap-1.5">
-                                    {mod.title}
-                                </h3>
-                                <p class="text-sm text-zinc-400 leading-relaxed">
-                                    {mod.description}
-                                </p>
-                            </div>
-                        </div>
+                <a href="/language-game" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--coral-soft)] text-[var(--coral)] flex items-center justify-center">
+                            <Gamepad2 class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Best {progressState.highScores.dash}</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Speedrun Dash</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Combo multipliers & rapid recall</p>
+                    </div>
+                </a>
 
-                        <div class="mt-6 pt-4 border-t border-zinc-800/80 flex items-center justify-between text-xs font-medium text-zinc-400 group-hover:text-yellow-200 transition-colors">
-                            <span>Launch Tool</span>
-                            <ArrowRight class="w-4 h-4 transform group-hover:translate-x-1 transition-transform" />
-                        </div>
-                    </a>
-                {/each}
+                <a href="/conjugator" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--sky-soft)] text-[var(--sky)] flex items-center justify-center">
+                            <Brain class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Dojo</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Verb Conjugator</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Timed tense drills + accent bar</p>
+                    </div>
+                </a>
+
+                <a href="/journal" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+                            <BookOpen class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">AI Editor</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Daily Journal</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Write stories & extract vocab</p>
+                    </div>
+                </a>
+
+                <a href="/canvas" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--mint-soft)] text-[var(--mint)] flex items-center justify-center">
+                            <PenTool class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Draw AI</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Alphabet Studio</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Hangul & Cyrillic handwriting</p>
+                    </div>
+                </a>
+
+                <a href="/vision" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--violet-soft)] text-[var(--violet)] flex items-center justify-center">
+                            <Eye class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Photo</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Visual Vision</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Describe real photos with AI</p>
+                    </div>
+                </a>
+
+                <a href="/map" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--sky-soft)] text-[var(--sky)] flex items-center justify-center">
+                            <Map class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">CEFR A1–C2</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Skill Map</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Thematic curriculum path</p>
+                    </div>
+                </a>
+
+                <a href="/calendar" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+                            <Calendar class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Heatmap</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Calendar & Log</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Monthly streaks & entries</p>
+                    </div>
+                </a>
+
+                <a href="/coding" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--violet-soft)] text-[var(--violet)] flex items-center justify-center">
+                            <Code2 class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">Polyglot</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Polyglot Code</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Code drills in {settingsState.targetProgrammingLanguage || 'Python'}</p>
+                    </div>
+                </a>
+
+                <a href="/stats" onclick={() => playTap()} class="pv-card-interactive rounded-2xl p-4 flex flex-col gap-3 group">
+                    <div class="flex items-center justify-between">
+                        <span class="w-10 h-10 rounded-xl bg-[var(--coral-soft)] text-[var(--coral)] flex items-center justify-center">
+                            <BarChart3 class="w-5 h-5" />
+                        </span>
+                        <span class="text-xs font-bold text-[var(--text-muted)]">{progressState.totalXp} XP</span>
+                    </div>
+                    <div>
+                        <h3 class="font-bold text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)]">Stats & Trophies</h3>
+                        <p class="text-xs text-[var(--text-muted)] mt-0.5">Charts, accuracy & badges</p>
+                    </div>
+                </a>
             </div>
-        </div>
-
-        <!-- Section 3: Immersion & Specialized Skills -->
-        <div class="flex flex-col gap-4">
-            <div class="flex items-center justify-between">
-                <div>
-                    <h2 class="text-xl md:text-2xl font-bold text-zinc-100 flex items-center gap-2">
-                        <span class="w-2 h-6 rounded-full bg-teal-400"></span>
-                        Handwriting, Coding & Culture
-                    </h2>
-                    <p class="text-zinc-400 text-sm mt-0.5">Explore character drawing stroke order, programming challenges, and dialects.</p>
-                </div>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {#each skillsModules as mod}
-                    {@const Icon = mod.icon}
-                    <a 
-                        href={mod.href}
-                        class="group relative overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 flex flex-col justify-between hover:border-zinc-700 hover:bg-zinc-800/50 hover:shadow-xl transition-all duration-200 hover:-translate-y-0.5"
-                    >
-                        <div class="flex flex-col gap-4">
-                            <div class="flex items-center justify-between">
-                                <div class="w-12 h-12 rounded-xl flex items-center justify-center {mod.iconColor}">
-                                    <Icon class="w-6 h-6" />
-                                </div>
-                                <span class="text-xs font-semibold px-2.5 py-1 rounded-full border {mod.color}">
-                                    {mod.badge}
-                                </span>
-                            </div>
-
-                            <div class="flex flex-col gap-1.5">
-                                <h3 class="text-lg font-bold text-zinc-100 group-hover:text-yellow-200 transition-colors flex items-center gap-1.5">
-                                    {mod.title}
-                                </h3>
-                                <p class="text-sm text-zinc-400 leading-relaxed">
-                                    {mod.description}
-                                </p>
-                            </div>
-                        </div>
-
-                        <div class="mt-6 pt-4 border-t border-zinc-800/80 flex items-center justify-between text-xs font-medium text-zinc-400 group-hover:text-yellow-200 transition-colors">
-                            <span>Explore</span>
-                            <ArrowRight class="w-4 h-4 transform group-hover:translate-x-1 transition-transform" />
-                        </div>
-                    </a>
-                {/each}
-            </div>
-        </div>
-
-        <!-- Section 4: Tracking & Configuration -->
-        <div class="flex flex-col gap-4">
-            <div class="flex items-center justify-between">
-                <div>
-                    <h2 class="text-xl md:text-2xl font-bold text-zinc-100 flex items-center gap-2">
-                        <span class="w-2 h-6 rounded-full bg-cyan-400"></span>
-                        Tracking & Configuration
-                    </h2>
-                    <p class="text-zinc-400 text-sm mt-0.5">Manage schedules, analyze statistics, and tune models and voices.</p>
-                </div>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {#each trackingModules as mod}
-                    {@const Icon = mod.icon}
-                    <a 
-                        href={mod.href}
-                        class="group relative overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60 p-6 flex flex-col justify-between hover:border-zinc-700 hover:bg-zinc-800/50 hover:shadow-xl transition-all duration-200 hover:-translate-y-0.5"
-                    >
-                        <div class="flex flex-col gap-4">
-                            <div class="flex items-center justify-between">
-                                <div class="w-12 h-12 rounded-xl flex items-center justify-center {mod.iconColor}">
-                                    <Icon class="w-6 h-6" />
-                                </div>
-                                <span class="text-xs font-semibold px-2.5 py-1 rounded-full border {mod.color}">
-                                    {mod.badge}
-                                </span>
-                            </div>
-
-                            <div class="flex flex-col gap-1.5">
-                                <h3 class="text-lg font-bold text-zinc-100 group-hover:text-yellow-200 transition-colors flex items-center gap-1.5">
-                                    {mod.title}
-                                </h3>
-                                <p class="text-sm text-zinc-400 leading-relaxed">
-                                    {mod.description}
-                                </p>
-                            </div>
-                        </div>
-
-                        <div class="mt-6 pt-4 border-t border-zinc-800/80 flex items-center justify-between text-xs font-medium text-zinc-400 group-hover:text-yellow-200 transition-colors">
-                            <span>Manage</span>
-                            <ArrowRight class="w-4 h-4 transform group-hover:translate-x-1 transition-transform" />
-                        </div>
-                    </a>
-                {/each}
-            </div>
-        </div>
-
-        <!-- Footer / Quick Help -->
-        <div class="mt-4 mb-8 flex flex-col md:flex-row items-center justify-between gap-4 p-4 rounded-2xl border border-zinc-800/60 bg-zinc-900/30 text-xs text-zinc-500">
-            <div class="flex items-center gap-2">
-                <span class="w-2 h-2 rounded-full bg-yellow-300/60"></span>
-                <span>Tip: You can return to this Welcome page at any time by clicking the <span class="text-zinc-300 font-semibold">ParlezVous</span> logo or <span class="text-zinc-300 font-semibold">Home</span> in the header.</span>
-            </div>
-
-            <div class="flex items-center gap-4">
-                <a href="/settings" class="hover:text-yellow-200 transition-colors underline-offset-4 hover:underline">Change Language</a>
-                <span>•</span>
-                <a href="/stats" class="hover:text-yellow-200 transition-colors underline-offset-4 hover:underline">View All Stats</a>
-            </div>
-        </div>
-
+        </section>
     </div>
 </div>

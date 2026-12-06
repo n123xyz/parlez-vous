@@ -13,7 +13,7 @@ The client application compiles as a desktop application (Linux/Windows/macOS) o
 2. **Node.js & pnpm**: Install Node.js and run `npm install -g pnpm`.
 3. **System Dependencies (Linux)**:
    ```bash
-   sudo apt install libglib2.0-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libwebkitgtk-6.0-dev libssl-dev libwebkit2gtk-4.1-dev
+   sudo apt install libglib2.0-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libwebkitgtk-6.0-dev libssl-dev libwebkit2gtk-4.1-dev libonnxruntime-dev
    ```
 
 ### Local Build:
@@ -98,31 +98,11 @@ By default, the server loads the `"tiny"` model size for fast, low-memory infere
 
 ## 3. Text-to-Speech (TTS) & Voice Output
 
-Parlez-vous? supports two modes for generating vocal output for the 3D avatar, depending on whether you want server-hosted or fully on-device operations:
+Parlez-vous? uses **Supertonic TTS (`supertonic-3`)** completely on-device on **both Desktop and Mobile** via ONNX Runtime — no external Python TTS server required:
 
-### Option A: Server-Based TTS using Qwen3-TTS (Best for Desktop / High Quality)
-1. Navigate to the `Qwen3-TTS` directory:
-   ```bash
-   cd Qwen3-TTS
-   ```
-2. Install dependencies using the `uv` tool:
-   ```bash
-   uv sync
-   ```
-3. Run the OpenAI-compatible TTS server with the custom voice checkpoint:
-   ```bash
-   uv run qwen_tts/cli/openai_server.py --port 5050 --checkpoint Qwen3-TTS-12Hz-0.6B-CustomVoice/ --no-flash-attn
-   ```
-This exposes the TTS server on port `5050` at the endpoint `http://localhost:5050/v1/audio/speech`.
-
-* **Desktop Setup:** Configured to point directly to `http://localhost:5050/v1/audio/speech` (default).
-* **Mobile Setup:** To use the server, update the TTS Server URL in the mobile app settings to your host machine's local network IP (e.g., `http://192.168.1.50:5050/v1/audio/speech`).
-
-### Option B: Local On-Device TTS using Supertonic (Best for Mobile / Offline)
-To support offline operation on mobile devices without running a Python server:
-1. The Android application includes the **Supertonic TTS** plugin (powered by `onnxruntime` and Kotlin).
-2. Go to the Settings screen in the application.
-3. Download the `supertonic-3` models directly. Once downloaded, the application will run all TTS synthesis locally on the device, eliminating the need for an external TTS server.
+1. Open the **Settings** screen in the application.
+2. Under **On-Device Voice Engine (Supertonic TTS)**, click **Download Models**.
+3. Pick your preferred voice style (`F1`–`F5` / `M1`–`M5`). Once downloaded, all TTS synthesis runs locally and offline.
 
 ---
 

@@ -78,7 +78,7 @@ pub const SCHEMA_V1: &str = "
     CREATE TABLE settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         target_language TEXT NOT NULL DEFAULT 'French',
-        tts_server_url TEXT NOT NULL DEFAULT 'http://localhost:5050/v1/audio/speech',
+        tts_server_url TEXT NOT NULL DEFAULT 'supertonic',
         asr_server_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:8000/v1/audio/transcriptions',
         ollama_server_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
         embedding_model TEXT NOT NULL DEFAULT 'nomic-embed-text',
@@ -176,7 +176,7 @@ pub const SCHEMA_V1: &str = "
     CREATE TABLE settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         target_language TEXT NOT NULL DEFAULT 'French',
-        tts_server_url TEXT NOT NULL DEFAULT 'http://localhost:5050/v1/audio/speech',
+        tts_server_url TEXT NOT NULL DEFAULT 'supertonic',
         asr_server_url TEXT NOT NULL DEFAULT 'http://127.0.0.1:8000/v1/audio/transcriptions',
         ollama_server_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
         embedding_model TEXT NOT NULL DEFAULT 'nomic-embed-text',

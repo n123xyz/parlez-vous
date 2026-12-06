@@ -12,7 +12,8 @@ graph TD
     B -->|rusqlite / sqlite-vec| C[(SQLite Database)]
     B -->|ONNX Runtime / Burn| D[Hangul Handwriting Model]
     B -->|Local HTTP API| E[Ollama LLM Engine]
-    B -->|Local HTTP API| F[Whisper ASR / Qwen3-TTS Servers]
+    B -->|Local HTTP API| F[Whisper ASR Server]
+    B -->|ONNX Runtime| H[On-Device Supertonic TTS (Desktop & Mobile)]
     B -->|LiteRT C API| G[On-Device Gemma Model (Android)]
 ```
 
@@ -26,7 +27,7 @@ The frontend communicates with the backend via Tauri's Inter-Process Communicati
 - **`generate_journal`**: Requests LLM prompt generation based on mood, weather, and current tier. Emits extracted vocabulary to the frontend.
 - **`chat_with_avatar`**: Orchestrates character conversational AI, combining chat history, local PDF textbook context, active tier theme, and multi-modal (audio/image) parameters.
 - **`infer_character`**: Accepts a canvas pixel array representing handwritten Korean Hangul, invokes the ONNX Jamo model, and returns the recognized character.
-- **`generate_tts_audio`**: Dispatches text output to OpenAI-compatible TTS APIs or the local Supertonic engine.
+- **`generate_supertonic_tts` / `generate_tts_audio`**: Runs local on-device speech synthesis via the Supertonic ONNX engine on both desktop and mobile.
 - **`upload_and_ingest_textbook`**: Initiates PDF extraction, text chunking, embedding generation, and vector insertion.
 
 ---

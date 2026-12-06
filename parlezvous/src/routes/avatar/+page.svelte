@@ -23,6 +23,8 @@
         toggleObjective, 
         createCustomScenario 
     } from '$lib/state/roleplay.svelte.ts';
+    import { awardXP } from '$lib/state/progress.svelte.ts';
+    import { Trash2, Volume2, VolumeX, Compass, Theater, RefreshCw, X, Send } from 'lucide-svelte';
     import { page } from '$app/stores';
 
     // Module variables for heavy libraries to avoid TDZ (Temporal Dead Zone) crashes
@@ -1150,6 +1152,8 @@
                 }).catch(e => console.error(e));
             }
             
+            awardXP(15, 'avatar', roleplayState.activeScenario ? 'Roleplay Turn' : 'Avatar Chat', true);
+
             await tick();
             if (chatScrollContainer) {
                 chatScrollContainer.scrollTo({ top: chatScrollContainer.scrollHeight, behavior: 'smooth' });
@@ -1594,12 +1598,12 @@
         {/if}
     </div>
 
-    <div class="flex-1 min-w-0 flex flex-col bg-zinc-900 rounded-2xl md:rounded-3xl border border-zinc-800 shadow-xl overflow-hidden md:w-1/3 min-h-0 {showHandwritingPanel ? 'xl:w-[620px]' : ''} {viewMode === 'avatar' ? 'hidden' : ''} {viewMode === 'chat' ? 'md:w-full' : ''}">
+    <div class="flex-1 min-w-0 flex flex-col pv-card rounded-2xl md:rounded-3xl overflow-hidden md:w-1/3 min-h-0 {showHandwritingPanel ? 'xl:w-[620px]' : ''} {viewMode === 'avatar' ? 'hidden' : ''} {viewMode === 'chat' ? 'md:w-full' : ''}">
         
-        <div class="p-4 md:p-6 border-b border-zinc-800 bg-zinc-900/50 backdrop-blur-md flex justify-between items-center shrink-0">
+        <div class="p-4 md:p-5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 backdrop-blur-md flex justify-between items-center shrink-0">
             <div>
                 <div class="flex items-center gap-2">
-                    <h2 class="text-lg md:text-xl font-bold text-yellow-200 leading-none">Practice</h2>
+                    <h2 class="font-display text-lg md:text-xl font-bold text-[var(--accent)] leading-none">Practice</h2>
                     {#if roleplayState.activeScenario}
                         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border {roleplayState.activeScenario.badgeColor}">
                             <span>{roleplayState.activeScenario.icon}</span>
@@ -1607,50 +1611,51 @@
                         </span>
                     {/if}
                 </div>
-                <p class="text-xs text-zinc-400 mt-1 hidden sm:block">
+                <p class="text-xs text-[var(--text-muted)] mt-1 hidden sm:block">
                     {roleplayState.activeScenario ? `Persona: ${roleplayState.activeScenario.personaName}` : 'Roleplay and get subtle corrections.'}
                 </p>
             </div>
             
-            <div class="flex gap-2 items-center relative group">
+            <div class="flex gap-1.5 items-center relative group">
                 {#if viewMode === 'chat'}
                     {@render viewModeControls()}
                 {/if}
                 <button 
                     type="button"
-                    class="p-2 rounded-xl transition-all font-bold text-xs uppercase flex items-center gap-1.5 border shadow-sm {roleplayState.activeScenario ? 'bg-yellow-200/15 text-yellow-300 border-yellow-200/40 hover:bg-yellow-200/25' : 'bg-zinc-800 text-zinc-300 border-zinc-700 hover:bg-zinc-700 hover:text-yellow-200'}"
+                    class="p-2 rounded-xl transition-all font-bold text-xs flex items-center gap-1.5 border {roleplayState.activeScenario ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]' : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--accent)]'}"
                     onclick={() => roleplayState.isSelectorOpen = true}
                     title="Choose Roleplay Persona & Scenario"
                 >
-                    <span class="text-sm">🎭</span>
+                    <Theater class="w-4 h-4" />
                     <span class="hidden sm:inline">{roleplayState.activeScenario ? 'Scenario' : 'Roleplay'}</span>
                 </button>
                 <button 
-                    class="p-2 rounded-xl transition-colors font-bold text-xs uppercase flex items-center gap-1 bg-zinc-800 text-zinc-500 hover:bg-red-500/20 hover:text-red-400"
+                    class="p-2 rounded-xl transition-colors text-xs flex items-center gap-1 bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
                     onclick={clearChat}
                     title="Clear Chat History"
                 >
-                    <span>🗑️</span>
-                    <span class="hidden sm:inline">Clear</span>
+                    <Trash2 class="w-4 h-4" />
                 </button>
                 <button 
-                    class="p-2 rounded-xl transition-colors font-bold text-xs uppercase flex items-center gap-1 {muteTts ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30' : 'bg-zinc-800 text-zinc-500 hover:bg-zinc-700'}"
+                    class="p-2 rounded-xl transition-colors text-xs flex items-center gap-1 border {muteTts ? 'bg-rose-500/15 text-rose-400 border-rose-500/30' : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:text-[var(--accent)]'}"
                     onclick={() => muteTts = !muteTts}
                     title={muteTts ? "TTS is Muted" : "TTS is Active"}
                 >
-                    <span>{muteTts ? '🔇' : '🔊'}</span>
-                    <span class="hidden sm:inline">TTS</span>
+                    {#if muteTts}
+                        <VolumeX class="w-4 h-4" />
+                    {:else}
+                        <Volume2 class="w-4 h-4" />
+                    {/if}
                 </button>
                 {#if isIngesting}
-                    <div class="w-6 h-6 rounded-full border-2 border-yellow-200 border-t-transparent animate-spin"></div>
+                    <div class="w-6 h-6 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin"></div>
                 {:else}
                     <button 
-                        class="p-2 rounded-xl transition-colors font-bold text-xs uppercase flex items-center gap-1 {mapFollowMode ? 'bg-yellow-500/20 text-yellow-200 hover:bg-yellow-500/30' : 'bg-zinc-800 text-zinc-500 hover:bg-zinc-700'}"
+                        class="p-2 rounded-xl transition-colors font-bold text-xs flex items-center gap-1 border {mapFollowMode ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]' : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]'}"
                         onclick={() => mapFollowMode = !mapFollowMode}
                         title={mapFollowMode ? "Curriculum Steering Active" : "Free Conversation Mode"}
                     >
-                        <span>🧭</span>
-                        <span class="hidden sm:inline">{mapFollowMode ? 'Map: ON' : 'Map: OFF'}</span>
+                        <Compass class="w-4 h-4" />
                     </button>
                     
                     <button class="p-2 bg-zinc-800 hover:bg-zinc-700 text-yellow-200 rounded-xl transition-colors" title="Textbook Settings">
@@ -1720,18 +1725,18 @@
                         <button
                             type="button"
                             onclick={() => roleplayState.isSelectorOpen = true}
-                            class="p-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-yellow-200 border border-zinc-800 text-xs transition-colors"
+                            class="p-1.5 rounded-xl bg-[var(--bg-elevated)] hover:text-[var(--accent)] text-[var(--text-muted)] border border-[var(--border-subtle)] transition-colors"
                             title="Switch Scenario"
                         >
-                            🔄
+                            <RefreshCw class="w-3.5 h-3.5" />
                         </button>
                         <button
                             type="button"
                             onclick={() => clearScenario()}
-                            class="p-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-500 hover:text-red-400 border border-zinc-800 text-xs transition-colors"
+                            class="p-1.5 rounded-xl bg-[var(--bg-elevated)] hover:text-rose-400 text-[var(--text-muted)] border border-[var(--border-subtle)] transition-colors"
                             title="Exit Roleplay"
                         >
-                            ✕
+                            <X class="w-3.5 h-3.5" />
                         </button>
                     </div>
                 </div>
@@ -1777,9 +1782,9 @@
                     </div>
                 {:else}
                     <div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
-                        <div class="px-4 py-2 sm:px-5 sm:py-3 rounded-2xl max-w-[85%] sm:max-w-[80%] shadow-md {msg.role === 'user' ? 'bg-yellow-200 text-zinc-900 rounded-tr-sm' : 'bg-zinc-800 text-zinc-100 border border-zinc-700 rounded-tl-sm'}">
+                        <div class="px-4 py-2.5 sm:px-5 sm:py-3 rounded-2xl max-w-[85%] sm:max-w-[80%] shadow-md {msg.role === 'user' ? 'bg-[var(--accent)] text-[var(--accent-fg)] font-medium rounded-tr-sm' : 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-subtle)] rounded-tl-sm'}">
                             {#if msg.role === 'assistant'}
-                                <div class="text-sm sm:text-base leading-relaxed prose prose-invert prose-sm max-w-none prose-p:my-1 prose-headings:my-2 prose-a:text-yellow-200">
+                                <div class="text-sm sm:text-base leading-relaxed prose prose-sm max-w-none prose-p:my-1 prose-headings:my-2 text-[var(--text-primary)]">
                                     {@html marked.parse(msg.content.replace(/<start_of_turn>\s*model\s*/g, '').replace(/<start_of_turn>/g, '').replace(/<end_of_turn>/g, '').replace(/[<\[](?:anim:[a-zA-Z0-9_-]+|laugh|breath|sigh|surprise|sad|cough|cry|whisper|yell|gasp|sneeze|sniff)[>\]]/g, ''))}
                                 </div>
                             {:else}
@@ -1791,9 +1796,9 @@
                         </div>
                         
                         {#if msg.role === 'user' && msg.correction}
-                            <div class="mt-2 mr-2 max-w-[80%] bg-zinc-900/80 px-3 py-2 rounded-xl border border-green-500/30">
-                                <p class="text-[10px] sm:text-xs font-semibold text-green-500 uppercase tracking-widest mb-0.5">Correction</p>
-                                <p class="text-xs sm:text-sm text-zinc-400 italic">{msg.correction}</p>
+                            <div class="mt-2 mr-2 max-w-[80%] bg-[var(--mint-soft)] px-3.5 py-2 rounded-xl border border-emerald-500/30">
+                                <p class="text-[10px] sm:text-xs font-bold text-[var(--mint)] uppercase tracking-widest mb-0.5">Natural Phrasing</p>
+                                <p class="text-xs sm:text-sm text-[var(--text-primary)] italic">{msg.correction}</p>
                             </div>
                         {/if}
                     </div>
@@ -1886,7 +1891,7 @@
                     bind:this={chatInputRef}
                     bind:value={currentInput}
                     placeholder={isMicActive ? "Speak now..." : "Message..."}
-                    class="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-xl px-3 sm:px-4 py-2 sm:py-3 focus:outline-none focus:border-yellow-200/50 transition-colors text-sm sm:text-base resize-none"
+                    class="pv-input flex-1 min-w-0 rounded-xl px-3 sm:px-4 py-2 sm:py-3 text-sm sm:text-base resize-none"
                     rows="1"
                     style="max-height: 120px;"
                     oninput={(e) => {
@@ -1913,9 +1918,10 @@
                         }
                     }}
                     disabled={isChatting || (!currentInput.trim() && !isMicActive)}
-                    class="bg-yellow-200 hover:bg-yellow-300 disabled:opacity-50 text-zinc-900 px-4 sm:px-6 py-2 sm:py-3 rounded-xl font-bold transition-colors shrink-0 text-sm sm:text-base"
+                    class="pv-btn-primary disabled:opacity-50 px-4 sm:px-5 py-2 sm:py-3 rounded-xl shrink-0 text-sm inline-flex items-center gap-1.5"
                 >
-                    Send
+                    <Send class="w-4 h-4" />
+                    <span class="hidden sm:inline">Send</span>
                 </button>
             </form>
         </div>

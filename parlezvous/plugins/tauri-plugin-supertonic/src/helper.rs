@@ -896,7 +896,6 @@ fn create_session(model_path: &str, use_gpu: bool, use_xnnpack: bool, ort_thread
         .with_optimization_level(GraphOptimizationLevel::Level3).map_err(|e| anyhow::anyhow!("{}", e))?
         .with_config_entry("session.intra_op.allow_spinning", "0").map_err(|e| anyhow::anyhow!("{}", e))?
         .with_config_entry("session.inter_op.allow_spinning", "0").map_err(|e| anyhow::anyhow!("{}", e))?
-        .with_config_entry("session.inter_op.allow_spinning", "0").map_err(|e| anyhow::anyhow!("{}", e))?
         .with_intra_threads(ort_threads).map_err(|e| anyhow::anyhow!("{}", e))?;
 
     if use_gpu {
@@ -907,10 +906,16 @@ fn create_session(model_path: &str, use_gpu: bool, use_xnnpack: bool, ort_thread
                 ort::execution_providers::CPUExecutionProvider::default().build(),
             ]).map_err(|e| anyhow::anyhow!("{}", e))?;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "macos")]
         {
             builder = builder.with_execution_providers([
                 ort::execution_providers::CoreMLExecutionProvider::default().build(),
+                ort::execution_providers::CPUExecutionProvider::default().build(),
+            ]).map_err(|e| anyhow::anyhow!("{}", e))?;
+        }
+        #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+        {
+            builder = builder.with_execution_providers([
                 ort::execution_providers::CPUExecutionProvider::default().build(),
             ]).map_err(|e| anyhow::anyhow!("{}", e))?;
         }

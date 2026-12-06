@@ -1,10 +1,13 @@
 <script lang="ts">
     import { invoke } from '@tauri-apps/api/core';
-    import { ollamaState } from '$lib/state/ollama.svelte.ts';
     import { settingsState } from '$lib/state/settings.svelte.ts';
+    import { awardXP, updateHighScore } from '$lib/state/progress.svelte.ts';
+    import { getLanguageMeta, getOfflineConjugationDrills } from '$lib/data/languageContent';
+    import { playCorrect, playWrong, playTap } from '$lib/services/sound';
     import toast from 'svelte-french-toast';
     import { onMount, onDestroy, tick } from 'svelte';
     import { timeTracker } from '$lib/state/timeTracker.svelte.ts';
+    import { Brain, Flame, ArrowRight, Sparkles, CheckCircle2, XCircle, Timer } from 'lucide-svelte';
 
     interface ConjugationExercise {
         subject: string;
@@ -26,151 +29,46 @@
         correct: boolean;
     }
 
-    // --- Core state ---
     let isGenerating = $state(false);
     let exercise = $state<ConjugationExercise | null>(null);
     let historyId = $state<number | null>(null);
     let userAnswer = $state('');
     let hasSubmitted = $state(false);
     let isCorrect = $state(false);
+    let streak = $state(0);
+
+    // Offline Instant Dojo support
+    let useInstantDojo = $state(false);
+    let offlineIndex = $state(0);
+    let langMeta = $derived(getLanguageMeta(settingsState.targetLanguage));
+    let offlineDrills = $derived(getOfflineConjugationDrills(settingsState.targetLanguage));
 
     let displaySentence = $derived.by(() => {
-        if (!exercise) return "";
+        if (!exercise) return '';
         const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        
-        // 1. Try exact substring match first
         const exactRegex = new RegExp(escapeRegExp(exercise.answer), 'i');
         if (exactRegex.test(exercise.sentence)) {
-            return exercise.sentence.replace(exactRegex, "___");
+            return exercise.sentence.replace(exactRegex, '______');
         }
-
-        // 2. Try splitting words and matching with gaps (e.g., "a beaucoup réfléchi")
-        const parts = exercise.answer.trim().split(/\s+/);
-        if (parts.length > 1) {
-            const boundLeft = `(^|[\\s.,!?;:'])`;
-            const boundRight = `(?=[\\s.,!?;:']|$)`;
-            
-            let pattern = "";
-            for (let i = 0; i < parts.length; i++) {
-                pattern += boundLeft + escapeRegExp(parts[i]) + boundRight;
-                if (i < parts.length - 1) {
-                    pattern += `(.*?)`; // Capture anything in between (like adverbs)
-                }
-            }
-            
-            try {
-                const seqRegex = new RegExp(pattern, 'i');
-                const match = exercise.sentence.match(seqRegex);
-                if (match) {
-                    let result = "";
-                    let groupIdx = 1;
-                    for (let i = 0; i < parts.length; i++) {
-                        const left = match[groupIdx++];
-                        result += left + "___";
-                        if (i < parts.length - 1) {
-                            const gap = match[groupIdx++];
-                            result += gap;
-                        }
-                    }
-                    return exercise.sentence.substring(0, match.index) + result + exercise.sentence.substring(match.index! + match[0].length);
-                }
-            } catch (e) {
-                console.error(e);
-            }
-        }
-
-        // 3. Fallback: fuzzy match on substrings (handles phrases, reflexive verbs, and typos)
-        const editDistance = (a: string, b: string) => {
-            if (a.length === 0) return b.length;
-            if (b.length === 0) return a.length;
-            const matrix = Array(a.length + 1).fill(null).map(() => Array(b.length + 1).fill(null));
-            for (let i = 0; i <= a.length; i++) matrix[i][0] = i;
-            for (let j = 0; j <= b.length; j++) matrix[0][j] = j;
-            for (let i = 1; i <= a.length; i++) {
-                for (let j = 1; j <= b.length; j++) {
-                    const indicator = a[i - 1] === b[j - 1] ? 0 : 1;
-                    matrix[i][j] = Math.min(
-                        matrix[i][j - 1] + 1,
-                        matrix[i - 1][j] + 1,
-                        matrix[i - 1][j - 1] + indicator
-                    );
-                }
-            }
-            return matrix[a.length][b.length];
-        };
-
-        const tokens = [];
-        let currentIndex = 0;
-        const splitRegex = /([ \t\n.,!?;:'"()]+)/;
-        const partsList = exercise.sentence.split(splitRegex);
-        
-        for (const p of partsList) {
-            if (p.length > 0) {
-                tokens.push({ text: p, start: currentIndex, end: currentIndex + p.length });
-                currentIndex += p.length;
-            }
-        }
-
-        const target = exercise.answer.trim().toLowerCase();
-        const maxAllowedDist = Math.max(1, Math.floor(target.length * 0.3));
-        let bestDist = 999;
-        let bestStart = -1;
-        let bestEnd = -1;
-
-        for (let startIdx = 0; startIdx < tokens.length; startIdx++) {
-            if (!tokens[startIdx].text.match(/[a-zàâçéèêëîïôûùüÿñæœ]/i)) continue;
-            
-            for (let endIdx = startIdx; endIdx < tokens.length; endIdx++) {
-                if (!tokens[endIdx].text.match(/[a-zàâçéèêëîïôûùüÿñæœ]/i)) continue;
-                
-                const subStart = tokens[startIdx].start;
-                const subEnd = tokens[endIdx].end;
-                const subText = exercise.sentence.substring(subStart, subEnd).trim().toLowerCase();
-                
-                // Fast prune: length difference must be reasonable
-                if (Math.abs(subText.length - target.length) <= Math.max(3, target.length * 0.5)) {
-                    const dist = editDistance(subText, target);
-                    if (dist <= maxAllowedDist && dist < bestDist) {
-                        bestDist = dist;
-                        bestStart = subStart;
-                        bestEnd = subEnd;
-                    }
-                }
-            }
-        }
-
-        if (bestStart !== -1) {
-            return exercise.sentence.substring(0, bestStart) + "___" + exercise.sentence.substring(bestEnd);
-        }
-
-        // 4. Final Fallback: replace the infinitive verb if we absolutely cannot find the answer
         const verbRegex = new RegExp(escapeRegExp(exercise.verb), 'i');
-        return exercise.sentence.replace(verbRegex, "___");
+        return exercise.sentence.replace(verbRegex, '______');
     });
 
-    // --- History & scoring ---
     let history = $state<HistoryEntry[]>([]);
     let recentScore = $derived(() => {
         const last10 = history.slice(-10);
-        return last10.filter(h => h.correct).length;
+        return last10.filter((h) => h.correct).length;
     });
 
-    // --- Timer ---
+    // Timer
     let timerSeconds = $state(0);
-    let timerMax = $state(120);   // initial default 2 min
+    let timerMax = $state(120);
     let timerInterval: ReturnType<typeof setInterval> | null = null;
     let timerActive = $state(false);
 
-    // Input ref for auto-focus
     let inputEl: HTMLInputElement | undefined = $state(undefined);
     let pageEl: HTMLDivElement | undefined = $state(undefined);
 
-    /**
-     * Compute the timer duration (in seconds) based on last-10 score.
-     * Score 0  → 180s (3 min)
-     * Score 10 → 30s
-     * Linear interpolation between.
-     */
     function computeTimerDuration(score: number): number {
         const MAX_TIME = 180;
         const MIN_TIME = 30;
@@ -186,7 +84,6 @@
         timerInterval = setInterval(() => {
             timerSeconds--;
             if (timerSeconds <= 0) {
-                // Timer expired — auto-submit if not yet done, then generate next
                 if (!hasSubmitted && exercise) {
                     checkAnswer();
                 }
@@ -203,9 +100,32 @@
         timerActive = false;
     }
 
+    async function loadInstantExercise() {
+        stopTimer();
+        const drills = offlineDrills;
+        if (!drills.length) return;
+        const item = drills[offlineIndex % drills.length];
+        offlineIndex++;
+        exercise = { ...item };
+        historyId = null;
+        userAnswer = '';
+        hasSubmitted = false;
+        isGenerating = false;
+        await tick();
+        inputEl?.focus();
+        startTimer();
+    }
+
     async function generateExercise() {
+        playTap();
+        if (useInstantDojo) {
+            await loadInstantExercise();
+            return;
+        }
+
         if (!settingsState.activeModel) {
-            toast.error('Please select an active model in settings.');
+            useInstantDojo = true;
+            await loadInstantExercise();
             return;
         }
 
@@ -225,12 +145,14 @@
             historyId = result.history_id;
         } catch (e) {
             console.error('Failed to generate exercise:', e);
-            toast.error('Failed to generate exercise: ' + e);
+            toast.error('AI offline — switching to Instant Practice!');
+            useInstantDojo = true;
+            await loadInstantExercise();
+            return;
         } finally {
             isGenerating = false;
         }
 
-        // Focus the input after the DOM updates (must be after isGenerating = false so the input is rendered)
         if (exercise) {
             await tick();
             inputEl?.focus();
@@ -240,26 +162,36 @@
 
     function checkAnswer() {
         if (!exercise || hasSubmitted) return;
+        stopTimer();
         hasSubmitted = true;
         isCorrect = userAnswer.trim().toLowerCase() === exercise.answer.trim().toLowerCase();
 
-        // Record to history (keep last 10)
-        history = [
-            ...history,
-            { exercise, userAnswer: userAnswer.trim(), correct: isCorrect }
-        ].slice(-10);
-
-        // Persist the result in the DB so tense stats stay up to date
-        if (historyId !== null) {
-            invoke('record_conjugation_result', { historyId, correct: isCorrect })
-                .catch(e => console.error('Failed to record result:', e));
+        if (isCorrect) {
+            streak++;
+            updateHighScore('conjugator', streak);
+            playCorrect(streak);
+            awardXP(15, 'conjugator', streak >= 3 ? `${streak}x Verb Streak!` : 'Correct Conjugation', true);
+        } else {
+            streak = 0;
+            playWrong();
         }
 
-        // Move focus to the outer div so page-level Enter handler is immediately active
+        history = [...history, { exercise, userAnswer: userAnswer.trim(), correct: isCorrect }].slice(-10);
+
+        if (historyId !== null) {
+            invoke('record_conjugation_result', { historyId, correct: isCorrect }).catch(() => {});
+        }
+
         tick().then(() => pageEl?.focus());
     }
 
-    /** Input-level: submit answer on Enter (guards blank) */
+    function insertAccent(ch: string) {
+        if (hasSubmitted) return;
+        playTap();
+        userAnswer += ch;
+        inputEl?.focus();
+    }
+
     function handleKeydown(e: KeyboardEvent) {
         if (e.key === 'Enter' && !hasSubmitted && userAnswer.trim()) {
             e.preventDefault();
@@ -267,24 +199,20 @@
         }
     }
 
-    /** Page-level: advance to next exercise on Enter after submission */
     function handlePageKeydown(e: KeyboardEvent) {
-        // Only act when the input is NOT focused (i.e. post-submission / disabled state)
         if (e.key === 'Enter' && hasSubmitted && document.activeElement !== inputEl) {
             e.preventDefault();
             generateExercise();
         }
     }
 
-    // Timer progress (0 → 1)
     let timerProgress = $derived(timerMax > 0 ? timerSeconds / timerMax : 0);
     let timerColor = $derived(() => {
-        if (timerProgress > 0.5) return '#facc15';   // yellow
-        if (timerProgress > 0.2) return '#f97316';   // orange
-        return '#ef4444';                              // red
+        if (timerProgress > 0.5) return 'var(--accent)';
+        if (timerProgress > 0.2) return '#fb923c';
+        return '#fb7185';
     });
 
-    // Format mm:ss
     function fmtTime(s: number): string {
         const m = Math.floor(s / 60);
         const sec = s % 60;
@@ -296,7 +224,8 @@
     });
 
     onDestroy(() => {
-        invoke('cancel_conjugation_generation').catch(e => console.error("Failed to cancel generation: ", e));
+        stopTimer();
+        invoke('cancel_conjugation_generation').catch(() => {});
         timeTracker.flushTime();
         timeTracker.stopTracking();
     });
@@ -304,93 +233,116 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<div class="w-full max-w-5xl mx-auto p-4 md:p-6 flex flex-col gap-6 md:gap-8 min-h-[calc(100vh-64px)] overflow-x-hidden" role="application" tabindex="0" onkeydown={handlePageKeydown} bind:this={pageEl}>
-
-    <!-- Header row -->
-    <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+<div
+    class="w-full max-w-5xl mx-auto p-4 md:p-8 flex flex-col gap-6 pb-12 outline-none"
+    role="application"
+    tabindex="0"
+    onkeydown={handlePageKeydown}
+    bind:this={pageEl}
+>
+    <!-- Header -->
+    <div class="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 border-b border-[var(--border-subtle)] pb-5">
         <div>
-            <h1 class="text-3xl font-bold text-yellow-200">Conjugator</h1>
-            <p class="text-xs text-zinc-500 mt-1">{settingsState.targetLanguage}</p>
+            <div class="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-[var(--accent)] mb-1">
+                <span>{langMeta.flag}</span>
+                <span>{settingsState.targetLanguage || 'French'} Grammar Dojo</span>
+            </div>
+            <h1 class="font-display text-3xl md:text-4xl font-bold text-[var(--text-primary)]">Verb Conjugator</h1>
         </div>
-        <div class="flex items-center gap-4">
-            <!-- Score badge -->
+
+        <div class="flex flex-wrap items-center gap-3">
+            <div class="inline-flex p-1 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                <button
+                    type="button"
+                    onclick={() => { playTap(); useInstantDojo = false; }}
+                    class="px-3 py-1.5 rounded-xl text-xs font-bold transition-colors {!useInstantDojo ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)]'}"
+                >
+                    AI Adaptive
+                </button>
+                <button
+                    type="button"
+                    onclick={() => { playTap(); useInstantDojo = true; loadInstantExercise(); }}
+                    class="px-3 py-1.5 rounded-xl text-xs font-bold transition-colors {useInstantDojo ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)]'}"
+                >
+                    Instant Drills
+                </button>
+            </div>
+
+            {#if streak > 0}
+                <div class="pv-card px-3.5 py-2 rounded-2xl flex items-center gap-1.5 text-sm font-extrabold text-orange-400">
+                    <Flame class="w-4 h-4 pv-flame" />
+                    <span>{streak}x</span>
+                </div>
+            {/if}
+
             {#if history.length > 0}
-                <div class="flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded-2xl px-5 py-2.5">
-                    <span class="text-xs font-bold tracking-widest text-zinc-500 uppercase">Score</span>
-                    <span class="text-2xl font-black tabular-nums"
-                        class:text-green-400={recentScore() >= 7}
-                        class:text-yellow-200={recentScore() >= 4 && recentScore() < 7}
-                        class:text-red-400={recentScore() < 4}
-                    >{recentScore()}</span>
-                    <span class="text-zinc-500 text-sm">/10</span>
+                <div class="pv-card px-4 py-2 rounded-2xl flex items-center gap-2">
+                    <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Last 10</span>
+                    <span class="text-lg font-extrabold tabular-nums text-[var(--accent)]">{recentScore()}/10</span>
                 </div>
             {/if}
 
             <button
                 id="new-exercise-btn"
-                class="bg-yellow-200 hover:bg-yellow-300 disabled:opacity-50 text-zinc-900 font-bold py-3 px-6 rounded-xl transition-all shadow-[0_0_15px_rgba(253,253,150,0.2)] active:scale-95"
+                type="button"
+                class="pv-btn-primary py-2.5 px-5 rounded-2xl text-sm inline-flex items-center gap-2 disabled:opacity-50"
                 onclick={generateExercise}
                 disabled={isGenerating}
             >
-                {isGenerating ? 'Generating...' : 'New Exercise'}
+                <Sparkles class="w-4 h-4" />
+                <span>{isGenerating ? 'Crafting...' : 'New Exercise'}</span>
             </button>
         </div>
     </div>
 
-    <!-- Main content area: exercise + sidebar history -->
+    <!-- Main Layout -->
     <div class="flex flex-col lg:flex-row gap-6 flex-1">
-
-        <!-- Exercise card -->
         <div class="flex-1 flex flex-col">
             {#if isGenerating}
-                <div class="flex-1 flex items-center justify-center bg-zinc-900/50 rounded-3xl border border-dashed border-zinc-700 min-h-[400px]">
-                    <div class="animate-pulse flex flex-col items-center">
-                        <div class="w-12 h-12 border-4 border-yellow-200 border-t-transparent rounded-full animate-spin"></div>
-                        <p class="mt-4 text-zinc-400 text-sm">Generating...</p>
-                    </div>
+                <div class="pv-card rounded-3xl p-12 flex flex-col items-center justify-center min-h-[380px] gap-4">
+                    <div class="w-12 h-12 border-4 border-[var(--border-subtle)] border-t-[var(--accent)] rounded-full animate-spin"></div>
+                    <p class="text-sm font-semibold text-[var(--text-secondary)]">Generating tailored verb drill...</p>
                 </div>
             {:else if exercise}
-                <div class="bg-zinc-900 border border-zinc-800 rounded-3xl p-5 sm:p-8 md:p-12 shadow-2xl relative overflow-hidden flex-1 w-full max-w-full">
-                    <div class="absolute top-0 right-0 w-32 h-32 bg-yellow-200/5 rounded-bl-[100px] -z-10"></div>
-
-                    <!-- Timer bar -->
+                <div class="pv-card rounded-3xl p-6 sm:p-8 md:p-10 space-y-6 pv-pop-in">
+                    <!-- Timer Bar -->
                     {#if timerActive}
-                        <div class="mb-6 flex items-center gap-3">
-                            <div class="flex-1 h-2 bg-zinc-800 rounded-full overflow-hidden">
+                        <div class="flex items-center gap-3">
+                            <Timer class="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                            <div class="flex-1 h-2 bg-[var(--bg-subtle)] rounded-full overflow-hidden">
                                 <div
                                     class="h-full rounded-full transition-all duration-1000 ease-linear"
                                     style="width: {timerProgress * 100}%; background: {timerColor()}"
                                 ></div>
                             </div>
-                            <span class="text-sm font-mono font-bold tabular-nums min-w-[50px] text-right"
-                                style="color: {timerColor()}"
-                            >{fmtTime(timerSeconds)}</span>
+                            <span class="text-xs font-mono-code font-bold tabular-nums min-w-[42px] text-right" style="color: {timerColor()}">
+                                {fmtTime(timerSeconds)}
+                            </span>
                         </div>
                     {/if}
 
-                    <div class="flex flex-col gap-8 items-center text-center">
-
+                    <div class="flex flex-col gap-6 items-center text-center">
                         <div class="space-y-1">
-                            <h2 class="text-4xl md:text-5xl font-bold text-zinc-100">{exercise.verb}</h2>
-                            <p class="text-yellow-200/80 font-medium italic">({exercise.translation})</p>
+                            <h2 class="font-display text-4xl md:text-5xl font-bold text-[var(--text-primary)]">{exercise.verb}</h2>
+                            <p class="text-sm font-semibold text-[var(--accent)] italic">({exercise.translation})</p>
                         </div>
-                        
-                        <div class="text-xl md:text-2xl font-medium text-zinc-300 break-words w-full">
+
+                        <div class="flex flex-wrap justify-center gap-3 w-full">
+                            <div class="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-5 py-2.5 rounded-2xl flex flex-col items-center min-w-[120px]">
+                                <span class="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)]">Tense</span>
+                                <span class="text-sm font-extrabold text-[var(--accent)]">{exercise.tense}</span>
+                            </div>
+                            <div class="bg-[var(--bg-elevated)] border border-[var(--border-subtle)] px-5 py-2.5 rounded-2xl flex flex-col items-center min-w-[120px]">
+                                <span class="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)]">Subject</span>
+                                <span class="text-sm font-extrabold text-[var(--text-primary)]">{exercise.subject}</span>
+                            </div>
+                        </div>
+
+                        <div class="w-full p-5 rounded-2xl bg-[var(--bg-elevated)]/70 border border-[var(--border-subtle)] text-lg md:text-2xl font-medium text-[var(--text-primary)] leading-relaxed">
                             {displaySentence}
                         </div>
 
-                        <div class="flex flex-wrap justify-center gap-3 md:gap-4 w-full">
-                            <div class="bg-zinc-950 border border-zinc-800 px-4 md:px-6 py-3 rounded-2xl flex flex-col items-center flex-1 min-w-[100px] max-w-[160px]">
-                                <span class="text-zinc-500 text-[10px] md:text-xs font-bold uppercase tracking-widest mb-1">Tense</span>
-                                <span class="text-yellow-200 font-bold text-sm md:text-base text-center break-words">{exercise.tense}</span>
-                            </div>
-                            <div class="bg-zinc-950 border border-zinc-800 px-4 md:px-6 py-3 rounded-2xl flex flex-col items-center flex-1 min-w-[100px] max-w-[160px]">
-                                <span class="text-zinc-500 text-[10px] md:text-xs font-bold uppercase tracking-widest mb-1">Subject</span>
-                                <span class="text-yellow-200 font-bold text-sm md:text-base text-center break-words">{exercise.subject}</span>
-                            </div>
-                        </div>
-
-                        <div class="w-full max-w-md mt-6 space-y-4">
+                        <div class="w-full max-w-md space-y-3">
                             <input
                                 id="conjugation-input"
                                 type="text"
@@ -398,99 +350,123 @@
                                 autocorrect="off"
                                 autocapitalize="off"
                                 spellcheck="false"
-                                data-form-type="other"
-                                data-lpignore="true"
                                 bind:value={userAnswer}
                                 bind:this={inputEl}
                                 onkeydown={handleKeydown}
-                                placeholder="Conjugation..."
+                                placeholder="Type conjugated verb..."
                                 disabled={hasSubmitted}
-                                class="w-full bg-zinc-950 border border-zinc-800 text-zinc-100 rounded-2xl px-6 py-4 focus:outline-none focus:border-yellow-200/50 transition-colors text-lg text-center"
-                            >
+                                class="pv-input w-full rounded-2xl px-5 py-4 text-lg font-bold text-center"
+                            />
+
+                            <!-- Special Accent Helper Keys -->
+                            {#if langMeta.accentKeys.length > 0 && !hasSubmitted}
+                                <div class="flex flex-wrap justify-center gap-1.5">
+                                    {#each langMeta.accentKeys as ch}
+                                        <button
+                                            type="button"
+                                            onclick={() => insertAccent(ch)}
+                                            class="px-2.5 py-1 rounded-lg bg-[var(--bg-elevated)] hover:border-[var(--accent-border)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)]"
+                                        >
+                                            {ch}
+                                        </button>
+                                    {/each}
+                                </div>
+                            {/if}
 
                             {#if !hasSubmitted}
                                 <button
                                     id="submit-answer-btn"
-                                    class="w-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-100 font-bold py-4 px-6 rounded-2xl transition-colors"
+                                    type="button"
+                                    class="pv-btn-primary w-full py-3.5 px-6 rounded-2xl text-sm disabled:opacity-50"
                                     onclick={checkAnswer}
                                     disabled={!userAnswer.trim()}
                                 >
-                                    Submit
+                                    Check Answer
                                 </button>
                             {:else}
                                 {#if isCorrect}
-                                    <div class="w-full bg-green-500/10 border border-green-500/30 text-green-500 font-bold py-4 px-6 rounded-2xl text-center flex flex-col gap-1 animate-fadeIn">
-                                        <span>✓ Correct</span>
+                                    <div class="w-full bg-[var(--mint-soft)] border border-emerald-500/30 text-[var(--mint)] font-bold py-4 px-6 rounded-2xl flex items-center justify-center gap-2 success-pulse">
+                                        <CheckCircle2 class="w-5 h-5" />
+                                        <span>Spot on! +15 XP</span>
                                     </div>
                                 {:else}
-                                    <div class="w-full bg-red-500/10 border border-red-500/30 text-red-400 font-bold py-4 px-6 rounded-2xl text-center flex flex-col gap-2 animate-fadeIn">
-                                        <span>✗ Incorrect</span>
-                                        <div class="text-sm font-normal flex flex-col">
-                                            <span class="text-xs text-zinc-400 uppercase tracking-wider">Answer</span>
-                                            <span class="text-lg md:text-xl text-yellow-200 break-words">{exercise.answer}</span>
+                                    <div class="w-full bg-[var(--coral-soft)] border border-rose-500/30 text-[var(--coral)] font-bold py-4 px-6 rounded-2xl space-y-1 pv-shake">
+                                        <div class="flex items-center justify-center gap-2">
+                                            <XCircle class="w-5 h-5" />
+                                            <span>Not quite</span>
                                         </div>
+                                        <div class="text-xs text-[var(--text-muted)] uppercase tracking-wider pt-1">Correct answer</div>
+                                        <div class="font-display text-2xl text-[var(--text-primary)]">{exercise.answer}</div>
                                     </div>
-
                                 {/if}
+
+                                <button
+                                    type="button"
+                                    onclick={generateExercise}
+                                    class="pv-btn-primary w-full py-3.5 px-6 rounded-2xl text-sm inline-flex items-center justify-center gap-2"
+                                >
+                                    <span>Next Verb (Enter)</span>
+                                    <ArrowRight class="w-4 h-4" />
+                                </button>
                             {/if}
                         </div>
-
                     </div>
                 </div>
             {:else}
-                <div class="flex-1 flex items-center justify-center bg-zinc-900/20 rounded-3xl border border-dashed border-zinc-800 min-h-[400px]">
-                    <p class="text-zinc-600 text-sm">Ready</p>
+                <div class="pv-card rounded-3xl p-10 flex flex-col items-center justify-center text-center min-h-[380px] gap-5">
+                    <div class="w-16 h-16 rounded-2xl bg-[var(--sky-soft)] text-[var(--sky)] flex items-center justify-center">
+                        <Brain class="w-8 h-8" />
+                    </div>
+                    <div class="space-y-1.5 max-w-md">
+                        <h3 class="font-display text-2xl font-bold text-[var(--text-primary)]">Ready to train tenses?</h3>
+                        <p class="text-sm text-[var(--text-secondary)]">
+                            Start an adaptive AI verb session or jump straight into instant curated drills for {settingsState.targetLanguage || 'French'}.
+                        </p>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-center gap-3">
+                        <button
+                            type="button"
+                            onclick={generateExercise}
+                            class="pv-btn-primary px-6 py-3 rounded-2xl text-sm inline-flex items-center gap-2"
+                        >
+                            <Sparkles class="w-4 h-4" />
+                            <span>Start AI Drill</span>
+                        </button>
+                        <button
+                            type="button"
+                            onclick={() => { useInstantDojo = true; loadInstantExercise(); }}
+                            class="pv-btn-secondary px-5 py-3 rounded-2xl text-sm"
+                        >
+                            Play Instant Drills
+                        </button>
+                    </div>
                 </div>
             {/if}
         </div>
 
-        <!-- History sidebar -->
+        <!-- Recent History Sidebar -->
         {#if history.length > 0}
             <div class="lg:w-72 shrink-0">
-                <div class="bg-zinc-900 border border-zinc-800 rounded-3xl p-5 sticky top-6">
-                    <h3 class="text-xs font-bold tracking-widest text-zinc-500 uppercase mb-4">Recent History</h3>
-
-                    <div class="flex flex-col gap-2">
+                <div class="pv-card rounded-3xl p-5 space-y-3">
+                    <h3 class="text-xs font-bold tracking-widest text-[var(--text-muted)] uppercase">Session Log</h3>
+                    <div class="space-y-2">
                         {#each [...history].reverse() as entry, i (history.length - 1 - i)}
-                            <div class="flex items-center gap-3 px-3 py-2.5 rounded-xl transition-colors {entry.correct ? 'bg-green-950/40' : 'bg-red-950/40'}"
-                            >
-                                <span class="text-lg shrink-0" class:text-green-400={entry.correct} class:text-red-400={!entry.correct}>
+                            <div class="flex items-center gap-3 px-3 py-2.5 rounded-xl border {entry.correct ? 'bg-[var(--mint-soft)] border-emerald-500/20' : 'bg-[var(--coral-soft)] border-rose-500/20'}">
+                                <span class="text-sm font-bold shrink-0 {entry.correct ? 'text-[var(--mint)]' : 'text-[var(--coral)]'}">
                                     {entry.correct ? '✓' : '✗'}
                                 </span>
-                                <div class="flex flex-col min-w-0">
-                                    <span class="text-sm font-semibold text-zinc-200 truncate">
-                                        {entry.exercise.verb}
-                                    </span>
-                                    <span class="text-xs text-zinc-500 truncate">
-                                        {entry.exercise.subject} · {entry.exercise.tense}
-                                    </span>
+                                <div class="min-w-0 flex-1">
+                                    <div class="text-xs font-bold text-[var(--text-primary)] truncate">{entry.exercise.verb}</div>
+                                    <div class="text-[11px] text-[var(--text-muted)] truncate">{entry.exercise.subject} · {entry.exercise.tense}</div>
                                 </div>
-                                <span class="ml-auto text-xs font-mono text-zinc-600 shrink-0">
+                                <span class="text-xs font-mono-code font-semibold text-[var(--text-secondary)] shrink-0">
                                     {entry.correct ? entry.userAnswer : entry.exercise.answer}
                                 </span>
                             </div>
                         {/each}
                     </div>
-
-                    <!-- Timer info -->
-                    {#if timerActive}
-                        <div class="mt-4 pt-4 border-t border-zinc-800 text-center">
-                            <span class="text-xs text-zinc-500 uppercase tracking-widest">Next in</span>
-                            <span class="text-sm font-mono font-bold ml-2" style="color: {timerColor()}">{fmtTime(timerSeconds)}</span>
-                        </div>
-                    {/if}
                 </div>
             </div>
         {/if}
     </div>
 </div>
-
-<style>
-    @keyframes fadeIn {
-        from { opacity: 0; transform: translateY(6px); }
-        to   { opacity: 1; transform: translateY(0); }
-    }
-    :global(.animate-fadeIn) {
-        animation: fadeIn 0.3s ease-out;
-    }
-</style>

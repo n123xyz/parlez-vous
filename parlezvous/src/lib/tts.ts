@@ -1,5 +1,4 @@
 import toast from 'svelte-french-toast';
-import { invoke } from '@tauri-apps/api/core';
 
 export let ttsAudioContext: AudioContext | null = null;
 export let ttsPlaybackRate: number = 1.0;
@@ -7,24 +6,41 @@ let mediaElementSource: MediaElementAudioSourceNode | null = null;
 let hiddenAudioElement: HTMLAudioElement | null = null;
 export let lipsyncNodeRef: any = null;
 
-// Initialize the shared audio context and the hidden audio element
+function ensureAudioElement(): HTMLAudioElement {
+    if (!hiddenAudioElement) {
+        hiddenAudioElement = document.createElement('audio');
+        hiddenAudioElement.preservesPitch = true;
+        hiddenAudioElement.style.display = 'none';
+        document.body.appendChild(hiddenAudioElement);
+    }
+    return hiddenAudioElement;
+}
+
+// Initialize the shared audio element (and WebAudio graph only when lip-sync needs it)
 export function initTTSAudio() {
-    if (ttsAudioContext) return;
-    ttsAudioContext = new AudioContext();
+    ensureAudioElement();
+}
 
-    hiddenAudioElement = document.createElement('audio');
-    hiddenAudioElement.preservesPitch = true;
-    hiddenAudioElement.style.display = 'none';
-    document.body.appendChild(hiddenAudioElement);
-
-    mediaElementSource = ttsAudioContext.createMediaElementSource(hiddenAudioElement);
-    mediaElementSource.connect(ttsAudioContext.destination);
+function ensureWebAudioGraph() {
+    const audioEl = ensureAudioElement();
+    if (!ttsAudioContext) {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!AudioCtx) return;
+        ttsAudioContext = new AudioCtx();
+    }
+    if (!mediaElementSource && ttsAudioContext) {
+        mediaElementSource = ttsAudioContext.createMediaElementSource(audioEl);
+        mediaElementSource.connect(ttsAudioContext.destination);
+    }
 }
 
 export function setLipSyncNode(node: any) {
     lipsyncNodeRef = node;
-    if (mediaElementSource && lipsyncNodeRef) {
-        mediaElementSource.connect(lipsyncNodeRef);
+    if (lipsyncNodeRef) {
+        ensureWebAudioGraph();
+        if (mediaElementSource) {
+            mediaElementSource.connect(lipsyncNodeRef);
+        }
     }
 }
 
@@ -52,24 +68,22 @@ export function sanitizeTTSInput(text: string): string {
 export function chunkSentences(text: string, locale: string = 'en'): string[] {
     if (!text.trim()) return [];
 
-    // Only pass locale to Segmenter if it's a valid BCP-47 tag format (e.g., 'en', 'pt-BR')
-    // Otherwise, pass undefined to use the system's default locale.
     const isValidBcp47 = /^[a-z]{2,3}(-[a-zA-Z0-9]+)*$/i.test(locale);
     const segmenterLocale = isValidBcp47 ? locale : undefined;
 
     try {
         const sentenceSegmenter = new Intl.Segmenter(segmenterLocale, { granularity: 'sentence' });
         const sentences = Array.from(sentenceSegmenter.segment(text))
-            .map(s => s.segment.trim())
-            .filter(s => s.length > 0);
+            .map((s) => s.segment.trim())
+            .filter((s) => s.length > 0);
 
         return pairSegments(sentences);
     } catch (e) {
         console.warn(`Intl.Segmenter failed for locale '${segmenterLocale}', falling back to 'en'`, e);
         const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
         const sentences = Array.from(sentenceSegmenter.segment(text))
-            .map(s => s.segment.trim())
-            .filter(s => s.length > 0);
+            .map((s) => s.segment.trim())
+            .filter((s) => s.length > 0);
         return pairSegments(sentences);
     }
 }
@@ -82,102 +96,54 @@ function pairSegments(segments: string[]): string[] {
             : segments[i];
         paired.push(chunk.trim());
     }
-    return paired.filter(s => s.length > 0);
+    return paired.filter((s) => s.length > 0);
+}
+
+/**
+ * Wrap raw 16-bit mono little-endian PCM bytes in a standard 44-byte RIFF/WAVE header
+ * so HTML5 <audio> plays identically across Linux WebKitGTK, macOS, Windows, and Android.
+ */
+function pcm16ToWavBlob(pcmBytes: Uint8Array, sampleRate: number): Blob {
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const blockAlign = numChannels * (bitsPerSample / 8);
+    const dataSize = pcmBytes.byteLength;
+
+    const buffer = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset: number, str: string) => {
+        for (let i = 0; i < str.length; i++) {
+            view.setUint8(offset + i, str.charCodeAt(i));
+        }
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataSize, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true); // PCM chunk size
+    view.setUint16(20, 1, true); // PCM format
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, byteRate, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, bitsPerSample, true);
+    writeStr(36, 'data');
+    view.setUint32(40, dataSize, true);
+
+    new Uint8Array(buffer, 44).set(pcmBytes);
+    return new Blob([buffer], { type: 'audio/wav' });
 }
 
 export async function playTTS(
     text: string,
-    ttsServerUrl: string,
+    _ttsServerUrl: string,
     onAnim?: (animCode: string, delayMs: number) => void,
     targetLang: string = 'en'
 ) {
-    if (!ttsAudioContext) initTTSAudio();
-
-    if (ttsAudioContext?.state === 'suspended') {
-        await ttsAudioContext.resume();
-    }
-
-    const sanitized = sanitizeTTSInput(text);
-
-    // 1. Replace <anim:code> with a hidden anchor BEFORE chunking
-    const animRegex = /[<\[]anim:([a-zA-Z0-9_-]+)[>\]]/g;
-    const textWithAnchors = sanitized.replace(animRegex, '|||ANIM_$1|||');
-
-    // 2. Chunk the text. The anchors safely ride along inside their specific chunk!
-    const chunks = chunkSentences(textWithAnchors, targetLang);
-
-    // Process chunks sequentially
-    for (const chunk of chunks) {
-        if (!chunk.trim()) continue;
-
-        // 3. Extract the animation meant for THIS specific audio chunk
-        const anchorRegex = /\|\|\|ANIM_([a-zA-Z0-9_-]+)\|\|\|/g;
-        const animsForThisChunk: string[] = [];
-        let match;
-
-        while ((match = anchorRegex.exec(chunk)) !== null) {
-            animsForThisChunk.push(match[1]);
-        }
-
-        // 4. Remove the anchors so the TTS engine gets clean text
-        const cleanChunk = chunk.replace(anchorRegex, '').trim();
-
-        if (!cleanChunk) continue; // Skip if chunk was ONLY an animation tag
-
-        try {
-            // Offload TTS request to Rust backend via the generate_tts_audio command
-            const rawAudioBytes: number[] = await invoke('generate_tts_audio', {
-                text: cleanChunk,
-                language: targetLang,
-                voice: 'sohee', // The backend will ignore this for Supertonic and use F1.json
-                speed: ttsPlaybackRate,
-                url: ttsServerUrl
-            });
-
-            const audioBytes = new Uint8Array(rawAudioBytes);
-            const arrayBuffer = audioBytes.buffer;
-            const blob = new Blob([arrayBuffer], { type: 'audio/wav' });
-            const url = URL.createObjectURL(blob);
-
-            if (hiddenAudioElement) {
-                hiddenAudioElement.src = url;
-                hiddenAudioElement.playbackRate = ttsPlaybackRate;
-                hiddenAudioElement.load(); // Force the browser to evaluate the file
-
-                try {
-                    // .play() returns a Promise that instantly REJECTS if the audio is corrupted/empty
-                    await hiddenAudioElement.play();
-
-                    // 5. TRIGGER THE ANIMATION IMMEDIATELY (0ms delay)
-                    if (onAnim && animsForThisChunk.length > 0) {
-                        onAnim(animsForThisChunk[0], 0);
-                    }
-
-                    // Wait for the audio chunk to finish before fetching the next one
-                    await new Promise<void>((resolve) => {
-                        // Resolve normally when finished
-                        hiddenAudioElement!.onended = () => resolve();
-
-                        // IF the audio crashes mid-playback, resolve anyway to prevent deadlocks!
-                        hiddenAudioElement!.onerror = (e) => {
-                            console.warn("Audio playback interrupted", e);
-                            resolve();
-                        };
-                    });
-
-                } catch (playError) {
-                    console.warn("Skipping invalid audio chunk:", playError);
-                    // The WAV was corrupted or empty (common on the final sentence). 
-                    // We just catch the error and do nothing, allowing the loop to finish gracefully!
-                } finally {
-                    URL.revokeObjectURL(url);
-                }
-            }
-
-        } catch (error) {
-            console.error("TTS Stream Error:", error);
-        }
-    }
+    await playSupertonicTTS(text, onAnim, targetLang);
 }
 
 export function normalizeSupertonicLocale(langStr: string): string {
@@ -200,30 +166,37 @@ export async function playSupertonicTTS(
     onAnim?: (animCode: string, delayMs: number) => void,
     targetLang: string = 'en'
 ) {
-    if (!ttsAudioContext) initTTSAudio();
-
-    if (ttsAudioContext?.state === 'suspended') {
-        await ttsAudioContext.resume();
+    const audioEl = ensureAudioElement();
+    if (ttsAudioContext && ttsAudioContext.state === 'suspended') {
+        await ttsAudioContext.resume().catch(() => {});
     }
 
     const sanitized = sanitizeTTSInput(text);
     const animRegex = /[<\[]anim:([a-zA-Z0-9_-]+)[>\]]/g;
     const textWithAnchors = sanitized.replace(animRegex, '|||ANIM_$1|||');
-    
-    // Normalize to BCP-47 only for the segmenter, so it doesn't crash on full names
+
     const bcp47Locale = normalizeSupertonicLocale(targetLang);
     const chunks = chunkSentences(textWithAnchors, bcp47Locale);
 
-    // Tauri invoke is dynamic to avoid breaking non-Tauri web builds
     let invoke: any;
     if ((window as any).__TAURI_INTERNALS__) {
         try {
             const core = await import('@tauri-apps/api/core');
             invoke = core.invoke;
         } catch (e) {
-            console.warn("Could not load tauri api", e);
+            console.warn('Could not load tauri api', e);
             return;
         }
+    } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        const cleanText = sanitized.replace(animRegex, '').trim();
+        if (cleanText) {
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(cleanText);
+            utter.lang = bcp47Locale;
+            utter.rate = ttsPlaybackRate;
+            window.speechSynthesis.speak(utter);
+        }
+        return;
     } else {
         return;
     }
@@ -243,76 +216,61 @@ export async function playSupertonicTTS(
         if (!cleanChunk) continue;
 
         try {
-            const response = await invoke('generate_supertonic_tts', {
+            const response = (await invoke('generate_supertonic_tts', {
                 text: cleanChunk,
                 lang: targetLang,
                 speed: ttsPlaybackRate,
                 steps: 6
-            }) as { audioBytes: number[]; sampleRate: number };
+            })) as { audioBytes: number[]; sampleRate: number };
 
-            // The Rust code returns an array of bytes representing WAV
-            const audioBytes = new Uint8Array(response.audioBytes);
+            const pcmBytes = new Uint8Array(response.audioBytes);
+            if (pcmBytes.byteLength < 2) continue;
 
-            // To create a valid WAV blob, we need to add a WAV header, but wait!
-            // Supertonic Rust returns raw PCM samples, or does it return full WAV bytes?
-            // The Rust code: write_wav_file writes WAV. But we returned `pcm_data`!
-            // Actually, we returned `pcm_data`. So it's raw 16-bit PCM.
-            // We need to convert raw PCM to an AudioBuffer, or we should return a full WAV file from Rust.
-            // Since we returned raw PCM bytes from Rust without WAV header, we must decode it manually or add a WAV header!
-            // Let's create an AudioBuffer directly from raw PCM bytes instead.
+            const sampleRate = response.sampleRate || 44100;
+            const wavBlob = pcm16ToWavBlob(pcmBytes, sampleRate);
+            const url = URL.createObjectURL(wavBlob);
 
-            const ctx = ttsAudioContext!;
-            const numSamples = audioBytes.length / 2; // 16-bit
-            const audioBuffer = ctx.createBuffer(1, numSamples, response.sampleRate || 22050);
-            const channelData = audioBuffer.getChannelData(0);
+            try {
+                if (ttsAudioContext && ttsAudioContext.state === 'suspended') {
+                    await ttsAudioContext.resume().catch(() => {});
+                }
 
-            const dataView = new DataView(audioBytes.buffer);
-            for (let i = 0; i < numSamples; i++) {
-                // Read 16-bit signed integer (little-endian)
-                const sample16 = dataView.getInt16(i * 2, true);
-                // Convert to float [-1.0, 1.0]
-                channelData[i] = sample16 / 32768.0;
+                audioEl.src = url;
+                audioEl.playbackRate = ttsPlaybackRate;
+                audioEl.load();
+
+                await audioEl.play();
+
+                if (onAnim && animsForThisChunk.length > 0) {
+                    onAnim(animsForThisChunk[0], 0);
+                }
+
+                await new Promise<void>((resolve) => {
+                    audioEl.onended = () => resolve();
+                    audioEl.onerror = (e) => {
+                        console.warn('Audio playback interrupted', e);
+                        resolve();
+                    };
+                });
+            } catch (playErr) {
+                console.error('HTMLAudioElement playback error:', playErr);
+                toast.error('Audio playback failed: ' + String(playErr));
+            } finally {
+                URL.revokeObjectURL(url);
             }
-
-            // Create AudioBufferSourceNode
-            const source = ctx.createBufferSource();
-            source.buffer = audioBuffer;
-            source.playbackRate.value = ttsPlaybackRate;
-
-            // Connect to hidden audio element destination
-            source.connect(ctx.destination);
-            if (lipsyncNodeRef) {
-                source.connect(lipsyncNodeRef);
-            }
-
-            source.start();
-
-            if (onAnim && animsForThisChunk.length > 0) {
-                onAnim(animsForThisChunk[0], 0);
-            }
-
-            await new Promise<void>((resolve) => {
-                source.onended = () => resolve();
-            });
-
         } catch (error) {
-            toast.error('Supertonic TTS failed' + error);
-            console.error("Supertonic TTS Error:", error);
+            toast.error('Supertonic TTS: ' + String(error));
+            console.error('Supertonic TTS Error:', error);
         }
     }
 }
 
-
 export async function playSmartTTS(
     text: string,
-    ttsServerUrl: string,
+    _ttsServerUrl: string,
     onAnim?: (animCode: string, delayMs: number) => void,
     targetLang: string = 'en'
 ) {
-    const isAndroidTauri = (window as any).__TAURI_INTERNALS__ && navigator.userAgent.toLowerCase().includes('android');
-    if (isAndroidTauri) {
-        await playSupertonicTTS(text, onAnim, targetLang);
-    } else {
-        await playTTS(text, ttsServerUrl, onAnim, targetLang);
-    }
+    // Use on-device Supertonic TTS across both Desktop and Mobile
+    await playSupertonicTTS(text, onAnim, targetLang);
 }

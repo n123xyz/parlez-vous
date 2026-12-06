@@ -1,0 +1,146 @@
+name: Release Signed Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-apk:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 28.0.13004108
+      ANDROID_COMPILE_SDK: 36
+      ANDROID_BUILD_TOOLS: 36.0.0
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: 'parlezvous/pnpm-lock.yaml'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & SDK platforms
+        run: |
+          sdkmanager "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}" "ndk;${NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: parlezvous/src-tauri -> target
+
+      - name: Fetch Qualcomm NPU runtime libraries
+        run: |
+          chmod +x ./parlezvous/libraries/fetch_qualcomm_library.sh
+          ./parlezvous/libraries/fetch_qualcomm_library.sh
+
+      - name: Prepare handwriting ONNX models
+        env:
+          MODELS_ARCHIVE_URL: ${{ secrets.MODELS_ARCHIVE_URL }}
+        run: |
+          mkdir -p parlezvous/src-tauri/models
+          if [ ! -f parlezvous/src-tauri/models/character_model.onnx ]; then
+            if [ -n "$MODELS_ARCHIVE_URL" ]; then
+              curl -fsSL "$MODELS_ARCHIVE_URL" -o /tmp/models.tar.gz
+              tar -xzf /tmp/models.tar.gz -C parlezvous/src-tauri/models
+              rm -f /tmp/models.tar.gz
+            else
+              echo "::error::parlezvous/src-tauri/models/character_model.onnx is missing. Set the MODELS_ARCHIVE_URL repository secret (tar.gz containing character_model.onnx, character_model.onnx.data, cyrillic_model.onnx, cyrillic_model.onnx.data) or commit the models."
+              exit 1
+            fi
+          fi
+
+      - name: Configure Android release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ]; then
+            echo "::error::Missing Android signing secrets. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS in GitHub repository secrets."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release-keystore.jks"
+          cat <<EOF > parlezvous/src-tauri/gen/android/keystore.properties
+          password=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          storeFile=${{ github.workspace }}/release-keystore.jks
+          EOF
+
+      - name: Install frontend dependencies
+        run: pnpm --dir parlezvous install --frozen-lockfile
+
+      - name: Build signed release APK
+        run: pnpm --dir parlezvous tauri android build --apk
+
+      - name: Locate & verify signed release APK
+        id: apk
+        run: |
+          APK_PATH=$(find parlezvous/src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Release APK not found!"
+            exit 1
+          fi
+          OUT_APK="${{ github.workspace }}/parlezvous-${{ steps.meta.outputs.tag }}.apk"
+          cp "$APK_PATH" "$OUT_APK"
+          ls -lh "$OUT_APK"
+          echo "apk_path=${OUT_APK}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up signing secrets
+        if: always()
+        run: |
+          rm -f "${{ github.workspace }}/release-keystore.jks"
+          rm -f parlezvous/src-tauri/gen/android/keystore.properties
+
+      - name: Publish GitHub Release with signed APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Parlez-Vous ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.apk.outputs.apk_path }}

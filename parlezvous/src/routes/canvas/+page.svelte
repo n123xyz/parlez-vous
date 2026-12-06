@@ -3,7 +3,10 @@
     import { onMount } from 'svelte';
     import toast from 'svelte-french-toast';
     import { settingsState } from '$lib/state/settings.svelte';
+    import { awardXP } from '$lib/state/progress.svelte.ts';
+    import { playCorrect, playWrong, playTap } from '$lib/services/sound';
     import { playSmartTTS } from '$lib/tts';
+    import { Volume2, Eye, EyeOff, Undo2, Shuffle, ChevronLeft, ChevronRight, PenTool } from 'lucide-svelte';
 
     type ScriptType = 'russian' | 'ukrainian' | 'korean' | 'latin';
 
@@ -25,6 +28,7 @@
     let isSubmitting = $state(false);
     let sessionCorrect = $state(0);
     let sessionTotal = $state(0);
+    let masteredChars = $state<Record<string, boolean>>({});
 
     // Vector strokes tracking
     type Point = { x: number; y: number };
@@ -49,13 +53,10 @@
         return isUppercase ? currentItem.uppercase : currentItem.lowercase;
     });
 
-    // Alias for tests expecting targetJamo
-    let targetJamo = $derived(targetChar);
-
     const SCRIPT_INFO: Record<ScriptType, { title: string; langCode: string; icon: string }> = {
-        russian: { title: 'Russian Cyrillic', langCode: 'ru', icon: '🇷🇺' },
-        ukrainian: { title: 'Ukrainian Cyrillic', langCode: 'uk', icon: '🇺🇦' },
-        korean: { title: 'Korean Hangul', langCode: 'ko', icon: '🇰🇷' },
+        russian: { title: 'Russian', langCode: 'ru', icon: '🇷🇺' },
+        ukrainian: { title: 'Ukrainian', langCode: 'uk', icon: '🇺🇦' },
+        korean: { title: 'Hangul', langCode: 'ko', icon: '🇰🇷' },
         latin: { title: 'Latin', langCode: 'en', icon: '🔤' }
     };
 
@@ -63,14 +64,12 @@
         ctx = canvas.getContext('2d', { willReadFrequently: true })!;
         resetCanvas();
 
-        // Always fetch get_all_jamo to satisfy existing test suite
         try {
             allJamo = (await tauriInvoke('get_all_jamo')) as string[];
-        } catch (e) {
+        } catch {
             allJamo = ['ㅏ', 'ㅐ', 'ㅂ', 'ㅃ', 'ㅊ', 'ㄷ', 'ㅔ', 'ㅓ', 'ㅡ', 'ㄱ'];
         }
 
-        // Auto-detect default script from user settings
         const target = (settingsState.targetLanguage || '').trim().toLowerCase();
         if (target.includes('korean')) {
             activeScript = 'korean';
@@ -98,11 +97,10 @@
                 letters = fetched;
                 return;
             }
-        } catch (e) {
-            console.warn('Could not fetch alphabet letters via IPC, using built-in table:', e);
+        } catch {
+            // Built-in fallback below
         }
 
-        // Built-in fallback alphabet datasets
         if (script === 'russian') {
             const ruChars = [
                 ['А','а','a','[a]',true],['Б','б','b','[b]',false],['В','в','v','[v]',false],
@@ -149,7 +147,7 @@
                 'ㅗ':'o','ㅍ':'p','ㄹ':'r','ㅅ':'s','ㅆ':'ss','ㅌ':'t','ㅜ':'u','ㅑ':'ya','ㅒ':'yae',
                 'ㅖ':'ye','ㅛ':'yo','ㅠ':'yu'
             };
-            letters = jamos.map(j => {
+            letters = jamos.map((j) => {
                 const rom = romanMap[j] ?? '';
                 const isV = ['a','ae','ya','yae','eo','e','ye','yo','u','yu','eu','i','o'].includes(rom);
                 return {
@@ -158,7 +156,7 @@
                 };
             });
         } else {
-            letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map(c => ({
+            letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((c) => ({
                 char: c, uppercase: c, lowercase: c.toLowerCase(), name: c,
                 romanization: c.toLowerCase(), pronunciation: `[${c.toLowerCase()}]`, script: 'latin',
                 is_vowel: ['A','E','I','O','U'].includes(c)
@@ -167,13 +165,35 @@
     }
 
     function resetCanvas() {
-        if (!canvas) return;
+        if (!canvas || !ctx) return;
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.lineWidth = 14;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.strokeStyle = '#18181b';
+    }
+
+    function redrawStrokes() {
+        resetCanvas();
+        for (const stroke of allStrokes) {
+            if (stroke.length === 0) continue;
+            ctx.beginPath();
+            ctx.moveTo(stroke[0].x, stroke[0].y);
+            for (let i = 1; i < stroke.length; i++) {
+                ctx.lineTo(stroke[i].x, stroke[i].y);
+            }
+            ctx.stroke();
+            ctx.closePath();
+        }
+    }
+
+    function undoStroke() {
+        if (allStrokes.length === 0) return;
+        playTap();
+        allStrokes = allStrokes.slice(0, -1);
+        result = null;
+        redrawStrokes();
     }
 
     function getCoordinates(e: MouseEvent | TouchEvent) {
@@ -210,7 +230,7 @@
             ctx.closePath();
             isDrawing = false;
             if (currentStroke.length > 0) {
-                allStrokes.push([...currentStroke]);
+                allStrokes = [...allStrokes, [...currentStroke]];
             }
         }
     }
@@ -260,31 +280,25 @@
         for (const stroke of allStrokes) {
             if (stroke.length === 0) continue;
             ghostCtx.beginPath();
-            const startX = ((stroke[0].x - minX) * scale) + dx;
-            const startY = ((stroke[0].y - minY) * scale) + dy;
-            ghostCtx.moveTo(startX, startY);
-
+            ghostCtx.moveTo((stroke[0].x - minX) * scale + dx, (stroke[0].y - minY) * scale + dy);
             for (let i = 1; i < stroke.length; i++) {
-                const mapX = ((stroke[i].x - minX) * scale) + dx;
-                const mapY = ((stroke[i].y - minY) * scale) + dy;
-                ghostCtx.lineTo(mapX, mapY);
+                ghostCtx.lineTo((stroke[i].x - minX) * scale + dx, (stroke[i].y - minY) * scale + dy);
             }
             ghostCtx.stroke();
         }
 
         const finalData = ghostCtx.getImageData(0, 0, 28, 28).data;
         const finalGrid = new Array(28 * 28).fill(0);
-
         for (let i = 0; i < 28 * 28; i++) {
             const val = finalData[i * 4] / 255.0;
             finalGrid[i] = val > 0.3 ? 255 : 0;
         }
-
         return finalGrid;
     }
 
     async function submitCanvas() {
-        if (isSubmitting || !targetChar) return;
+        const effectiveTarget = targetChar || allJamo[0] || 'ㅏ';
+        if (isSubmitting || !effectiveTarget) return;
         isSubmitting = true;
         const pixels = preprocessCanvas();
 
@@ -292,16 +306,21 @@
             const pred = (await tauriInvoke('infer_character', {
                 pixels,
                 vocabId: 1,
-                targetText: targetChar
+                targetText: effectiveTarget
             })) as string;
 
             result = pred;
             sessionTotal++;
 
-            const isMatch = pred.trim().toLowerCase() === targetChar.trim().toLowerCase();
+            const isMatch = pred.trim().toLowerCase() === effectiveTarget.trim().toLowerCase();
             if (isMatch) {
                 sessionCorrect++;
-                toast.success(`${targetChar} ${currentItem?.romanization ? `(${currentItem.romanization})` : ''}`);
+                masteredChars[effectiveTarget] = true;
+                playCorrect(sessionCorrect);
+                awardXP(10, 'canvas', `Drew ${effectiveTarget}`, true);
+                toast.success(`${effectiveTarget} ${currentItem?.romanization ? `(${currentItem.romanization})` : ''}`);
+            } else {
+                playWrong();
             }
         } catch (e) {
             console.error('Inference error:', e);
@@ -313,18 +332,21 @@
 
     function nextLetter() {
         if (letters.length === 0) return;
+        playTap();
         currentIndex = (currentIndex + 1) % letters.length;
         clearCanvas();
     }
 
     function prevLetter() {
         if (letters.length === 0) return;
+        playTap();
         currentIndex = (currentIndex - 1 + letters.length) % letters.length;
         clearCanvas();
     }
 
     function randomLetter() {
         if (letters.length <= 1) return;
+        playTap();
         let next = Math.floor(Math.random() * letters.length);
         while (next === currentIndex) {
             next = Math.floor(Math.random() * letters.length);
@@ -334,6 +356,7 @@
     }
 
     function selectLetter(index: number) {
+        playTap();
         currentIndex = index;
         clearCanvas();
     }
@@ -345,121 +368,150 @@
     }
 </script>
 
-<div class="alphabet-page">
-    <!-- Header: Script Selector -->
-    <div class="script-tabs">
+<div class="max-w-lg w-full mx-auto p-4 md:p-8 flex flex-col items-center gap-5 pb-12">
+    <!-- Header -->
+    <div class="w-full text-center space-y-1">
+        <div class="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-[var(--accent)]">
+            <PenTool class="w-3.5 h-3.5" />
+            <span>Handwriting Recognition Studio</span>
+        </div>
+        <h1 class="font-display text-3xl font-bold text-[var(--text-primary)]">Alphabet Studio</h1>
+    </div>
+
+    <!-- Script Selector Tabs -->
+    <div class="w-full p-1.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] grid grid-cols-4 gap-1">
         {#each (Object.keys(SCRIPT_INFO) as ScriptType[]) as scriptKey}
             <button
-                class="script-tab {activeScript === scriptKey ? 'tab-active' : ''}"
-                onclick={() => loadAlphabet(scriptKey)}
+                type="button"
+                class="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl text-xs font-bold transition-all {activeScript === scriptKey
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'}"
+                onclick={() => { playTap(); loadAlphabet(scriptKey); }}
             >
-                <span class="tab-icon">{SCRIPT_INFO[scriptKey].icon}</span>
-                <span class="tab-text">{SCRIPT_INFO[scriptKey].title}</span>
+                <span>{SCRIPT_INFO[scriptKey].icon}</span>
+                <span class="truncate">{SCRIPT_INFO[scriptKey].title}</span>
             </button>
         {/each}
     </div>
 
     <!-- Letter Strip -->
     {#if letters.length > 0}
-        <div class="letter-strip-container">
-            <div class="letter-strip">
+        <div class="w-full overflow-x-auto scrollbar-none">
+            <div class="flex gap-1.5 py-1">
                 {#each letters as item, idx}
+                    {@const ch = isUppercase ? item.uppercase : item.lowercase}
+                    {@const isMastered = !!masteredChars[ch]}
                     <button
-                        class="strip-item {idx === currentIndex ? 'strip-active' : ''}"
+                        type="button"
+                        class="relative min-w-[36px] h-9 rounded-xl border text-sm font-bold flex items-center justify-center transition-all {idx === currentIndex
+                            ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)] shadow-md'
+                            : isMastered
+                                ? 'bg-[var(--mint-soft)] text-[var(--mint)] border-emerald-500/30'
+                                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:border-[var(--accent-border)]'}"
                         onclick={() => selectLetter(idx)}
                     >
-                        {isUppercase ? item.uppercase : item.lowercase}
+                        {ch}
                     </button>
                 {/each}
             </div>
         </div>
     {/if}
 
-    <!-- Letter Card -->
-    <div class="letter-card">
-        <div class="card-top-bar">
+    <!-- Target Character Showcase Card -->
+    <div class="pv-card w-full rounded-3xl p-5 flex flex-col items-center gap-4">
+        <div class="w-full flex items-center justify-between">
             {#if activeScript !== 'korean'}
-                <div class="case-toggle">
+                <div class="inline-flex p-0.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
                     <button
-                        class="case-btn {isUppercase ? 'case-active' : ''}"
+                        type="button"
+                        class="px-2.5 py-1 rounded-lg text-xs font-bold {isUppercase ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)]'}"
                         onclick={() => { isUppercase = true; clearCanvas(); }}
-                    >
-                        Aa
-                    </button>
+                    >Aa</button>
                     <button
-                        class="case-btn {!isUppercase ? 'case-active' : ''}"
+                        type="button"
+                        class="px-2.5 py-1 rounded-lg text-xs font-bold {!isUppercase ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)]'}"
                         onclick={() => { isUppercase = false; clearCanvas(); }}
-                    >
-                        aa
-                    </button>
+                    >aa</button>
                 </div>
+            {:else}
+                <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Jamo</span>
             {/if}
 
-            <button
-                class="guide-btn {showGuide ? 'guide-active' : ''}"
-                onclick={() => showGuide = !showGuide}
-                title="Toggle Guide"
-            >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
-                    <circle cx="12" cy="12" r="3"/>
-                </svg>
-                Guide
-            </button>
+            <div class="flex items-center gap-2">
+                <button
+                    type="button"
+                    class="px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 transition-colors {showGuide
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent-border)]'
+                        : 'bg-[var(--bg-elevated)] text-[var(--text-muted)] border-[var(--border-subtle)]'}"
+                    onclick={() => { playTap(); showGuide = !showGuide; }}
+                >
+                    {#if showGuide}
+                        <Eye class="w-3.5 h-3.5" />
+                    {:else}
+                        <EyeOff class="w-3.5 h-3.5" />
+                    {/if}
+                    <span>Guide</span>
+                </button>
 
-            <button class="audio-btn" onclick={playLetterAudio} title="Play audio">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
-                </svg>
-            </button>
-        </div>
-
-        <div class="letter-display">
-            <span class="main-char">{targetChar}</span>
-            <div class="letter-meta">
-                <span class="meta-roman">{currentItem?.romanization || ''}</span>
-                <span class="meta-pron">{currentItem?.pronunciation || ''}</span>
+                <button
+                    type="button"
+                    class="p-2 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--accent)] hover:border-[var(--accent-border)]"
+                    onclick={playLetterAudio}
+                    title="Play audio"
+                >
+                    <Volume2 class="w-4 h-4" />
+                </button>
             </div>
         </div>
 
-        <!-- Navigator -->
-        <div class="card-nav">
-            <button class="nav-btn" onclick={prevLetter} aria-label="Previous">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="15 18 9 12 15 6"/>
-                </svg>
+        <div class="flex items-center justify-between w-full px-2">
+            <button
+                type="button"
+                class="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--accent)]"
+                onclick={prevLetter}
+                aria-label="Previous"
+            >
+                <ChevronLeft class="w-5 h-5" />
             </button>
-            <button class="nav-btn" onclick={randomLetter} aria-label="Random">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/>
-                    <polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>
-                </svg>
-            </button>
-            <button class="nav-btn" onclick={nextLetter} aria-label="Next">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="9 18 15 12 9 6"/>
-                </svg>
+
+            <div class="text-center">
+                <div class="font-display text-6xl font-bold text-[var(--text-primary)] leading-none">{targetChar}</div>
+                <div class="flex items-center justify-center gap-2 mt-2">
+                    <span class="text-base font-extrabold text-[var(--accent)]">{currentItem?.romanization || ''}</span>
+                    <span class="text-xs font-mono-code text-[var(--text-muted)]">{currentItem?.pronunciation || ''}</span>
+                </div>
+            </div>
+
+            <button
+                type="button"
+                class="p-2.5 rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--accent)]"
+                onclick={nextLetter}
+                aria-label="Next"
+            >
+                <ChevronRight class="w-5 h-5" />
             </button>
         </div>
     </div>
 
-    <!-- Drawing Canvas -->
+    <!-- Drawing Pad -->
     <div
-        class="canvas-wrapper"
-        class:correct-glow={result !== null && result.trim().toLowerCase() === targetChar.trim().toLowerCase()}
-        class:incorrect-glow={result !== null && result.trim().toLowerCase() !== targetChar.trim().toLowerCase()}
+        class="relative bg-white p-1.5 rounded-3xl border-2 transition-all shadow-xl {result !== null && result.trim().toLowerCase() === targetChar.trim().toLowerCase()
+            ? 'border-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.35)]'
+            : result !== null
+                ? 'border-rose-400 shadow-[0_0_24px_rgba(251,113,133,0.3)]'
+                : 'border-[var(--border-strong)]'}"
     >
         {#if showGuide && targetChar}
-            <div class="canvas-ghost-guide">{targetChar}</div>
+            <div class="absolute inset-0 flex items-center justify-center text-[9rem] font-extrabold text-zinc-900/10 pointer-events-none select-none leading-none">
+                {targetChar}
+            </div>
         {/if}
 
         <canvas
             bind:this={canvas}
             width={280}
             height={280}
-            class="draw-canvas"
+            class="block rounded-2xl cursor-crosshair touch-none w-[280px] h-[280px] relative z-10"
             onmousedown={startDrawing}
             onmousemove={draw}
             onmouseup={stopDrawing}
@@ -473,414 +525,70 @@
     </div>
 
     <!-- Action Controls -->
-    <div class="action-bar">
-        <button class="btn-secondary" onclick={clearCanvas}>
+    <div class="w-full flex items-center gap-2.5">
+        <button
+            type="button"
+            class="pv-btn-secondary p-3 rounded-2xl"
+            onclick={undoStroke}
+            disabled={allStrokes.length === 0}
+            title="Undo stroke"
+        >
+            <Undo2 class="w-4 h-4" />
+        </button>
+
+        <button
+            type="button"
+            class="pv-btn-secondary px-4 py-3 rounded-2xl text-xs font-bold"
+            onclick={clearCanvas}
+        >
             Clear
         </button>
 
-        <button class="btn-primary" onclick={submitCanvas} disabled={isSubmitting}>
+        <button
+            type="button"
+            class="pv-btn-primary flex-1 py-3 px-4 rounded-2xl text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+            onclick={submitCanvas}
+            disabled={isSubmitting}
+        >
             {#if isSubmitting}
-                <div class="spinner"></div>
+                <div class="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
             {:else}
                 Submit
             {/if}
         </button>
 
-        <button class="btn-secondary" onclick={nextLetter}>
-            Next
+        <button
+            type="button"
+            class="pv-btn-secondary p-3 rounded-2xl"
+            onclick={randomLetter}
+            title="Random letter"
+        >
+            <Shuffle class="w-4 h-4" />
         </button>
     </div>
 
-    <!-- Minimal Feedback -->
+    <!-- Recognition Feedback -->
     {#if result !== null}
+        {@const match = result.trim().toLowerCase() === targetChar.trim().toLowerCase()}
         <div
-            class="feedback-chip"
-            class:chip-correct={result.trim().toLowerCase() === targetChar.trim().toLowerCase()}
-            class:chip-wrong={result.trim().toLowerCase() !== targetChar.trim().toLowerCase()}
+            class="px-4 py-2 rounded-full text-xs font-extrabold border pv-pop-in {match
+                ? 'bg-[var(--mint-soft)] border-emerald-500/30 text-[var(--mint)]'
+                : 'bg-[var(--coral-soft)] border-rose-500/30 text-[var(--coral)]'}"
         >
-            {#if result.trim().toLowerCase() === targetChar.trim().toLowerCase()}
-                <span class="chip-icon">✓</span>
-                <span>{targetChar} ({currentItem?.romanization || ''})</span>
+            {#if match}
+                ✓ Perfect! {targetChar} ({currentItem?.romanization || ''})
             {:else}
-                <span class="chip-icon">✗</span>
-                <span>Drew {result} · Target {targetChar}</span>
+                ✗ Recognized “{result}” · Target “{targetChar}”
             {/if}
         </div>
     {/if}
 
-    <!-- Minimal Score Track -->
     {#if sessionTotal > 0}
-        <div class="score-strip">
-            <span class="score-num">{sessionCorrect}/{sessionTotal}</span>
-            <div class="score-track">
-                <div class="score-fill" style="width: {(sessionCorrect / sessionTotal) * 100}%"></div>
+        <div class="flex items-center gap-3 text-xs font-bold text-[var(--text-muted)]">
+            <span>Session: {sessionCorrect}/{sessionTotal}</span>
+            <div class="w-24 h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                <div class="h-full bg-emerald-400 rounded-full transition-all" style="width: {(sessionCorrect / sessionTotal) * 100}%"></div>
             </div>
         </div>
     {/if}
 </div>
-
-<style>
-    .alphabet-page {
-        max-width: 440px;
-        margin: 0 auto;
-        padding: 1.5rem 1rem 3rem;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 1.25rem;
-    }
-
-    /* Tabs */
-    .script-tabs {
-        display: flex;
-        gap: 0.35rem;
-        background: #18181b;
-        padding: 0.35rem;
-        border-radius: 0.875rem;
-        border: 1px solid #27272a;
-        width: 100%;
-        overflow-x: auto;
-    }
-    .script-tab {
-        flex: 1;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 0.35rem;
-        padding: 0.45rem 0.6rem;
-        font-size: 0.75rem;
-        font-weight: 700;
-        color: #a1a1aa;
-        background: transparent;
-        border: none;
-        border-radius: 0.625rem;
-        cursor: pointer;
-        transition: all 0.15s ease;
-        white-space: nowrap;
-    }
-    .script-tab:hover {
-        color: #fde68a;
-    }
-    .tab-active {
-        background: #27272a;
-        color: #fde68a !important;
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
-    }
-    .tab-icon {
-        font-size: 0.85rem;
-    }
-
-    /* Letter strip */
-    .letter-strip-container {
-        width: 100%;
-        overflow-x: auto;
-        scrollbar-width: none;
-    }
-    .letter-strip-container::-webkit-scrollbar {
-        display: none;
-    }
-    .letter-strip {
-        display: flex;
-        gap: 0.3rem;
-        padding: 0.1rem 0;
-    }
-    .strip-item {
-        min-width: 32px;
-        height: 32px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 0.5rem;
-        background: #18181b;
-        border: 1px solid #27272a;
-        color: #71717a;
-        font-size: 0.85rem;
-        font-weight: 700;
-        cursor: pointer;
-        transition: all 0.15s;
-    }
-    .strip-item:hover {
-        background: #27272a;
-        color: #d4d4d8;
-    }
-    .strip-active {
-        background: #fde68a !important;
-        color: #18181b !important;
-        border-color: #fde68a !important;
-        box-shadow: 0 0 8px rgba(253, 230, 138, 0.3);
-    }
-
-    /* Letter Card */
-    .letter-card {
-        width: 100%;
-        background: #18181b;
-        border: 1px solid rgba(253, 230, 138, 0.15);
-        border-radius: 1.25rem;
-        padding: 1rem 1.25rem;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 0.75rem;
-    }
-    .card-top-bar {
-        width: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-    }
-    .case-toggle {
-        display: flex;
-        background: #27272a;
-        border-radius: 0.5rem;
-        padding: 2px;
-    }
-    .case-btn {
-        background: transparent;
-        border: none;
-        color: #a1a1aa;
-        font-size: 0.75rem;
-        font-weight: 700;
-        padding: 0.2rem 0.5rem;
-        border-radius: 0.375rem;
-        cursor: pointer;
-    }
-    .case-active {
-        background: #3f3f46;
-        color: #fde68a;
-    }
-    .guide-btn {
-        display: flex;
-        align-items: center;
-        gap: 0.3rem;
-        background: #27272a;
-        border: 1px solid #3f3f46;
-        color: #71717a;
-        border-radius: 0.5rem;
-        padding: 0.25rem 0.55rem;
-        font-size: 0.75rem;
-        font-weight: 600;
-        cursor: pointer;
-    }
-    .guide-active {
-        color: #fde68a;
-        border-color: rgba(253, 230, 138, 0.4);
-    }
-    .audio-btn {
-        width: 32px;
-        height: 32px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: #27272a;
-        border: 1px solid #3f3f46;
-        border-radius: 0.5rem;
-        color: #fde68a;
-        cursor: pointer;
-        transition: all 0.15s;
-    }
-    .audio-btn:hover {
-        background: #3f3f46;
-    }
-
-    .letter-display {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 0.2rem;
-    }
-    .main-char {
-        font-size: 3.5rem;
-        font-weight: 800;
-        color: #fafafa;
-        line-height: 1;
-    }
-    .letter-meta {
-        display: flex;
-        gap: 0.5rem;
-        align-items: center;
-    }
-    .meta-roman {
-        font-size: 1rem;
-        font-weight: 700;
-        color: #fde68a;
-    }
-    .meta-pron {
-        font-size: 0.8rem;
-        color: #71717a;
-        font-family: monospace;
-    }
-
-    .card-nav {
-        display: flex;
-        gap: 0.5rem;
-    }
-    .nav-btn {
-        width: 34px;
-        height: 34px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: #27272a;
-        border: 1px solid #3f3f46;
-        border-radius: 0.5rem;
-        color: #a1a1aa;
-        cursor: pointer;
-        transition: all 0.15s;
-    }
-    .nav-btn:hover {
-        background: #3f3f46;
-        color: #fde68a;
-    }
-
-    /* Canvas */
-    .canvas-wrapper {
-        position: relative;
-        background: #fff;
-        padding: 4px;
-        border-radius: 1.25rem;
-        border: 2px solid #3f3f46;
-        transition: all 0.25s ease;
-    }
-    .correct-glow {
-        border-color: #4ade80;
-        box-shadow: 0 0 16px rgba(74, 222, 128, 0.3);
-    }
-    .incorrect-glow {
-        border-color: #f87171;
-        box-shadow: 0 0 16px rgba(248, 113, 113, 0.25);
-    }
-    .canvas-ghost-guide {
-        position: absolute;
-        inset: 0;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-size: 9rem;
-        font-weight: 800;
-        color: rgba(24, 24, 27, 0.08);
-        pointer-events: none;
-        user-select: none;
-        line-height: 1;
-    }
-    .draw-canvas {
-        display: block;
-        border-radius: 0.875rem;
-        cursor: crosshair;
-        touch-action: none;
-        width: 280px;
-        height: 280px;
-        position: relative;
-        z-index: 1;
-    }
-
-    /* Actions */
-    .action-bar {
-        display: flex;
-        gap: 0.5rem;
-        width: 100%;
-    }
-    .btn-primary {
-        flex: 1.5;
-        padding: 0.7rem 1rem;
-        background: #fde68a;
-        color: #18181b;
-        font-weight: 800;
-        font-size: 0.9rem;
-        border: none;
-        border-radius: 0.75rem;
-        cursor: pointer;
-        transition: background 0.15s;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-    .btn-primary:hover:not(:disabled) {
-        background: #fef08a;
-    }
-    .btn-primary:disabled {
-        opacity: 0.6;
-        cursor: not-allowed;
-    }
-    .btn-secondary {
-        flex: 1;
-        padding: 0.7rem 1rem;
-        background: #27272a;
-        border: 1px solid #3f3f46;
-        color: #d4d4d8;
-        font-weight: 700;
-        font-size: 0.9rem;
-        border-radius: 0.75rem;
-        cursor: pointer;
-        transition: background 0.15s;
-    }
-    .btn-secondary:hover {
-        background: #3f3f46;
-    }
-
-    /* Feedback */
-    .feedback-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-        padding: 0.4rem 0.85rem;
-        border-radius: 999px;
-        font-size: 0.85rem;
-        font-weight: 700;
-        animation: fadeIn 0.2s ease-out;
-    }
-    .chip-correct {
-        background: rgba(34, 197, 94, 0.15);
-        border: 1px solid rgba(74, 222, 128, 0.4);
-        color: #4ade80;
-    }
-    .chip-wrong {
-        background: rgba(239, 68, 68, 0.15);
-        border: 1px solid rgba(248, 113, 113, 0.4);
-        color: #f87171;
-    }
-    .chip-icon {
-        font-weight: 900;
-    }
-
-    /* Score */
-    .score-strip {
-        display: flex;
-        align-items: center;
-        gap: 0.6rem;
-    }
-    .score-num {
-        font-size: 0.75rem;
-        font-weight: 700;
-        color: #71717a;
-    }
-    .score-track {
-        width: 64px;
-        height: 4px;
-        background: #27272a;
-        border-radius: 2px;
-        overflow: hidden;
-    }
-    .score-fill {
-        height: 100%;
-        background: #4ade80;
-        border-radius: 2px;
-        transition: width 0.3s ease;
-    }
-
-    /* Spinner */
-    .spinner {
-        width: 16px;
-        height: 16px;
-        border: 2px solid #18181b44;
-        border-top-color: #18181b;
-        border-radius: 50%;
-        animation: spin 0.6s linear infinite;
-    }
-    @keyframes spin {
-        to { transform: rotate(360deg); }
-    }
-    @keyframes fadeIn {
-        from { opacity: 0; transform: translateY(4px); }
-        to { opacity: 1; transform: translateY(0); }
-    }
-</style>

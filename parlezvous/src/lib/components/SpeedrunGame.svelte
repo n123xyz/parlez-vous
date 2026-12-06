@@ -1,13 +1,17 @@
 <script lang="ts">
-    import { onMount } from 'svelte';
+    import { onMount, onDestroy } from 'svelte';
     import toast from 'svelte-french-toast';
     import { playSmartTTS, initTTSAudio } from '$lib/tts';
     import { settingsState } from '$lib/state/settings.svelte';
+    import { progressState, awardXP, updateHighScore } from '$lib/state/progress.svelte.ts';
+    import { getOfflineDashPuzzles, getLanguageMeta } from '$lib/data/languageContent';
+    import { playCorrect, playWrong, playTap } from '$lib/services/sound';
+    import { Flame, Trophy, Volume2, Zap, SkipForward, Sparkles, Timer } from 'lucide-svelte';
 
     let {
         title,
         subtitle,
-        isLanguageGame,
+        isLanguageGame = false,
         store,
         initQueue,
         popPuzzle,
@@ -27,7 +31,43 @@
     let isLoading = $state(true);
     let answerInput = $state('');
     let options = $state<string[]>([]);
-    
+
+    // Arcade game state
+    let score = $state(0);
+    let combo = $state(0);
+    let solvedCount = $state(0);
+    let selectedOption = $state<string | null>(null);
+    let feedbackState = $state<'idle' | 'correct' | 'wrong'>('idle');
+    let useInstantMode = $state(false);
+    let instantIndex = $state(0);
+    let instantPuzzles = $derived(getOfflineDashPuzzles(settingsState.targetLanguage));
+
+    // Speed bonus timer (15s per question)
+    const BONUS_MAX = 15;
+    let bonusTime = $state(BONUS_MAX);
+    let bonusTimer: ReturnType<typeof setInterval> | null = null;
+
+    let langMeta = $derived(getLanguageMeta(settingsState.targetLanguage));
+    let bestScore = $derived(isLanguageGame ? progressState.highScores.dash : progressState.highScores.coding);
+    let multiplier = $derived(Math.min(5, 1 + Math.floor(combo / 3)));
+
+    function startBonusTimer() {
+        stopBonusTimer();
+        bonusTime = BONUS_MAX;
+        bonusTimer = setInterval(() => {
+            if (bonusTime > 0 && feedbackState === 'idle') {
+                bonusTime = Math.max(0, +(bonusTime - 0.1).toFixed(1));
+            }
+        }, 100);
+    }
+
+    function stopBonusTimer() {
+        if (bonusTimer) {
+            clearInterval(bonusTimer);
+            bonusTimer = null;
+        }
+    }
+
     function shuffleArray(array: string[]) {
         const newArr = [...array];
         for (let i = newArr.length - 1; i > 0; i--) {
@@ -41,37 +81,52 @@
         if (!currentPuzzle) return;
         initTTSAudio();
         const textToPlay = currentPuzzle.code_with_blank || currentPuzzle.code;
-        // Clean blank tokens for TTS so it sounds better
-        const cleanText = textToPlay.replace('___BLANK___', 'blank');
-        const langMap: Record<string, string> = {
-            english: 'en', korean: 'ko', japanese: 'ja', arabic: 'ar',
-            bulgarian: 'bg', czech: 'cs', danish: 'da', german: 'de',
-            greek: 'el', spanish: 'es', estonian: 'et', finnish: 'fi',
-            french: 'fr', hindi: 'hi', croatian: 'hr', hungarian: 'hu',
-            indonesian: 'id', italian: 'it', lithuanian: 'lt', latvian: 'lv',
-            dutch: 'nl', polish: 'pl', portuguese: 'pt', romanian: 'ro',
-            russian: 'ru', slovak: 'sk', slovenian: 'sl', swedish: 'sv',
-            turkish: 'tr', ukrainian: 'uk', vietnamese: 'vi'
-        };
-        const langName = currentPuzzle.language.toLowerCase();
-        const lang = langMap[langName] || langName;
-        await playSmartTTS(cleanText, settingsState.ttsServerUrl, undefined, lang);
+        const cleanText = textToPlay.replace('___BLANK___', 'blank').replace('Translate into English:', '').trim();
+        await playSmartTTS(cleanText, settingsState.ttsServerUrl, undefined, langMeta.code);
+    }
+
+    function loadInstantPuzzle() {
+        const list = instantPuzzles;
+        if (!list.length) return;
+        const p = list[instantIndex % list.length];
+        instantIndex++;
+        currentPuzzle = p;
+        puzzleType = 'speedrun';
+        options = shuffleArray([p.correct_answer, ...p.distractors]);
+        isLoading = false;
+        feedbackState = 'idle';
+        selectedOption = null;
+        startBonusTimer();
+    }
+
+    function enableInstantMode() {
+        playTap();
+        useInstantMode = true;
+        loadInstantPuzzle();
     }
 
     async function nextPuzzle() {
-        isLoading = true;
         answerInput = '';
+        selectedOption = null;
+        feedbackState = 'idle';
+
+        if (useInstantMode) {
+            loadInstantPuzzle();
+            return;
+        }
+
+        isLoading = true;
         const rawPuzzle = await popPuzzle();
         if (rawPuzzle) {
             try {
                 currentPuzzle = JSON.parse(rawPuzzle.question_data);
                 puzzleType = rawPuzzle.question_type as any;
-                
                 if (puzzleType === 'speedrun') {
                     options = shuffleArray([currentPuzzle.correct_answer, ...currentPuzzle.distractors]);
                 }
-            } catch(e) {
-                console.error("Invalid JSON from backend", e);
+                startBonusTimer();
+            } catch (e) {
+                console.error('Invalid JSON from backend', e);
                 nextPuzzle();
                 return;
             }
@@ -82,157 +137,328 @@
         isLoading = false;
     }
 
+    function recordSuccess() {
+        combo++;
+        solvedCount++;
+        const speedBonus = Math.round(bonusTime * 2);
+        const gained = (20 + speedBonus) * multiplier;
+        score += gained;
+        updateHighScore(isLanguageGame ? 'dash' : 'coding', score);
+        playCorrect(combo);
+        awardXP(
+            12,
+            isLanguageGame ? 'dash' : 'coding',
+            combo >= 3 ? `${combo}x Combo (+${gained} pts)` : `+${gained} pts`,
+            true
+        );
+    }
+
+    function checkKeystone() {
+        if (!currentPuzzle || feedbackState !== 'idle') return;
+        const correct = currentPuzzle.exact_answer.trim().toLowerCase() === answerInput.trim().toLowerCase();
+        if (correct) {
+            feedbackState = 'correct';
+            recordSuccess();
+            setTimeout(() => nextPuzzle(), 650);
+        } else {
+            feedbackState = 'wrong';
+            combo = 0;
+            playWrong();
+            toast.error('Not quite — try again!');
+            setTimeout(() => (feedbackState = 'idle'), 500);
+        }
+    }
+
+    function checkSpeedrun(selected: string) {
+        if (!currentPuzzle || feedbackState !== 'idle') return;
+        selectedOption = selected;
+        if (selected === currentPuzzle.correct_answer) {
+            feedbackState = 'correct';
+            recordSuccess();
+            setTimeout(() => nextPuzzle(), 650);
+        } else {
+            feedbackState = 'wrong';
+            combo = 0;
+            playWrong();
+            setTimeout(() => {
+                selectedOption = null;
+                feedbackState = 'idle';
+            }, 600);
+        }
+    }
+
+    function handleKeydown(e: KeyboardEvent) {
+        if (puzzleType === 'speedrun' && feedbackState === 'idle' && options.length > 0) {
+            const idx = parseInt(e.key, 10) - 1;
+            if (idx >= 0 && idx < options.length) {
+                checkSpeedrun(options[idx]);
+            }
+        }
+    }
+
     onMount(() => {
         (async () => {
             await initQueue();
             await nextPuzzle();
         })();
-        
+
         const pollInterval = setInterval(() => {
-            if (!currentPuzzle && !isLoading && store.queue.length > 0) {
+            if (!useInstantMode && !currentPuzzle && !isLoading && store.queue.length > 0) {
                 nextPuzzle();
             }
         }, 1000);
-        
+
         return () => {
             clearInterval(pollInterval);
+            stopBonusTimer();
             stopQueue();
         };
     });
 
-    function checkKeystone() {
-        if (!currentPuzzle) return;
-        const correct = currentPuzzle.exact_answer.trim().toLowerCase() === answerInput.trim().toLowerCase();
-        if (correct) {
-            toast.success("Correct!");
-            nextPuzzle();
-        } else {
-            toast.error("Incorrect. Try again.");
-        }
-    }
-
-    function checkSpeedrun(selected: string) {
-        if (!currentPuzzle) return;
-        if (selected === currentPuzzle.correct_answer) {
-            toast.success("Correct!");
-            nextPuzzle();
-        } else {
-            toast.error("Incorrect. Try again.");
-        }
-    }
+    onDestroy(() => {
+        stopBonusTimer();
+    });
 </script>
 
-<div class="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col p-4 md:p-8">
-    <div class="max-w-3xl w-full mx-auto flex-1 flex flex-col pt-12 md:pt-20">
-        
-        {#if title || subtitle}
-        <div class="mb-12 text-center">
-            {#if title}
-            <h1 class="text-4xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-yellow-200 to-amber-500 mb-4">
-                {title}
-            </h1>
-            {/if}
-            {#if subtitle}
-            <p class="text-zinc-400">{subtitle}</p>
+<svelte:window onkeydown={handleKeydown} />
+
+<div class="min-h-full w-full flex flex-col p-4 md:p-8">
+    <div class="max-w-3xl w-full mx-auto flex-1 flex flex-col gap-6 py-2 md:py-6">
+
+        <!-- Header -->
+        <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div>
+                <div class="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-[var(--accent)] mb-1">
+                    <Zap class="w-3.5 h-3.5 fill-current" />
+                    <span>{isLanguageGame ? `${langMeta.flag} ${settingsState.targetLanguage || 'Language'} Arcade` : `${settingsState.targetProgrammingLanguage || 'Python'} Arena`}</span>
+                </div>
+                <h1 class="font-display text-3xl md:text-4xl font-bold text-[var(--text-primary)]">
+                    {title || (isLanguageGame ? 'Speedrun Dash' : 'Polyglot Code')}
+                </h1>
+                {#if subtitle}
+                    <p class="text-xs sm:text-sm text-[var(--text-muted)] mt-1">{subtitle}</p>
+                {/if}
+            </div>
+
+            {#if isLanguageGame}
+                <div class="inline-flex p-1 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] self-start">
+                    <button
+                        type="button"
+                        onclick={() => { playTap(); useInstantMode = false; nextPuzzle(); }}
+                        class="px-3 py-1.5 rounded-xl text-xs font-bold transition-colors {!useInstantMode ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+                    >
+                        AI Adaptive
+                    </button>
+                    <button
+                        type="button"
+                        onclick={enableInstantMode}
+                        class="px-3 py-1.5 rounded-xl text-xs font-bold transition-colors {useInstantMode ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+                    >
+                        Instant Arcade
+                    </button>
+                </div>
             {/if}
         </div>
-        {/if}
 
+        <!-- Live Arcade HUD -->
+        <div class="grid grid-cols-3 gap-3">
+            <div class="pv-card rounded-2xl px-4 py-3 flex items-center justify-between">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">Score</span>
+                <span class="text-xl font-extrabold text-[var(--accent)] tabular-nums">{score}</span>
+            </div>
+
+            <div class="pv-card rounded-2xl px-4 py-3 flex items-center justify-between">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1">
+                    <Flame class="w-3.5 h-3.5 text-orange-400 {combo > 0 ? 'pv-flame' : ''}" />
+                    Combo
+                </span>
+                <span class="text-xl font-extrabold text-[var(--text-primary)] tabular-nums">
+                    {combo} <span class="text-xs font-bold text-orange-400">×{multiplier}</span>
+                </span>
+            </div>
+
+            <div class="pv-card rounded-2xl px-4 py-3 flex items-center justify-between">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1">
+                    <Trophy class="w-3.5 h-3.5 text-[var(--accent)]" />
+                    Best
+                </span>
+                <span class="text-xl font-extrabold text-[var(--text-primary)] tabular-nums">{bestScore}</span>
+            </div>
+        </div>
+
+        <!-- Puzzle Stage -->
         <div class="flex-1 flex flex-col justify-center">
             {#if isLoading || (!currentPuzzle && store.isGenerating)}
-                <div class="flex flex-col items-center justify-center space-y-6">
-                    <div class="w-12 h-12 border-4 border-zinc-800 border-t-yellow-300 rounded-full animate-spin"></div>
-                    <p class="text-zinc-400 animate-pulse">Generating your next puzzle...</p>
+                <div class="pv-card rounded-3xl p-10 flex flex-col items-center justify-center text-center gap-5">
+                    <div class="w-12 h-12 border-4 border-[var(--border-subtle)] border-t-[var(--accent)] rounded-full animate-spin"></div>
+                    <div class="space-y-1">
+                        <p class="text-base font-bold text-[var(--text-primary)]">Crafting your next challenge...</p>
+                        <p class="text-xs text-[var(--text-muted)]">Waiting for local AI puzzle queue</p>
+                    </div>
+                    {#if isLanguageGame}
+                        <button
+                            type="button"
+                            onclick={enableInstantMode}
+                            class="pv-btn-primary px-5 py-2.5 rounded-2xl text-xs inline-flex items-center gap-2"
+                        >
+                            <Sparkles class="w-4 h-4" />
+                            <span>Play Instant Arcade Now (No Wait)</span>
+                        </button>
+                    {/if}
                 </div>
             {:else if currentPuzzle}
-                <div class="bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl p-6 md:p-10 transform transition-all">
-                    
-                    <div class="flex items-center justify-between mb-6">
-                        <span class="px-3 py-1 bg-zinc-800 text-yellow-300 text-sm font-medium rounded-full uppercase tracking-wider">
-                            {currentPuzzle.language}
-                        </span>
-                        <span class="text-zinc-500 text-sm font-medium uppercase tracking-widest">
-                            {puzzleType === 'keystone' ? 'Keystone' : 'Speed Run'}
-                        </span>
+                <div class="pv-card rounded-3xl p-6 md:p-8 space-y-6 pv-pop-in">
+                    <!-- Speed Bonus Timer Bar -->
+                    <div class="space-y-1.5">
+                        <div class="flex items-center justify-between text-xs">
+                            <span class="inline-flex items-center gap-1.5 font-bold uppercase tracking-wider text-[var(--accent)]">
+                                <span class="px-2.5 py-0.5 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)]">
+                                    {currentPuzzle.language}
+                                </span>
+                                <span class="text-[var(--text-muted)]">
+                                    {puzzleType === 'keystone' ? 'Fill-in Blank' : 'Quick Choice'}
+                                </span>
+                            </span>
+                            <span class="inline-flex items-center gap-1 font-mono-code font-bold text-[var(--text-muted)] tabular-nums">
+                                <Timer class="w-3.5 h-3.5 text-[var(--accent)]" />
+                                {bonusTime.toFixed(1)}s bonus
+                            </span>
+                        </div>
+                        <div class="w-full h-1.5 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                            <div
+                                class="h-full rounded-full transition-all duration-100 {bonusTime > 5 ? 'bg-gradient-to-r from-amber-400 to-emerald-400' : 'bg-rose-400'}"
+                                style="width: {(bonusTime / BONUS_MAX) * 100}%"
+                            ></div>
+                        </div>
                     </div>
 
-                    <div class="bg-[#1e1e1e] rounded-xl p-6 mb-8 overflow-x-auto shadow-inner border border-zinc-800/50 relative group">
-                        <div class="flex gap-2 absolute top-3 left-3 opacity-30">
-                            <div class="w-3 h-3 rounded-full bg-red-500"></div>
-                            <div class="w-3 h-3 rounded-full bg-yellow-500"></div>
-                            <div class="w-3 h-3 rounded-full bg-green-500"></div>
-                        </div>
-                        {#if isLanguageGame}
-                            <button 
+                    <!-- Prompt Display -->
+                    {#if isLanguageGame}
+                        <div class="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] p-6 md:p-8 text-center relative">
+                            <button
+                                type="button"
                                 onclick={handlePlayTTS}
-                                class="absolute top-2 right-2 p-2 bg-zinc-800/80 hover:bg-zinc-700 text-yellow-300 rounded-lg transition-colors border border-zinc-700 hover:border-yellow-300/50 flex items-center justify-center group-hover:opacity-100 opacity-60"
+                                class="absolute top-3.5 right-3.5 p-2.5 rounded-xl bg-[var(--bg-surface)] hover:text-[var(--accent)] text-[var(--text-secondary)] border border-[var(--border-subtle)] transition-colors"
                                 aria-label="Play pronunciation"
                                 title="Play audio"
                             >
-                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
-                                  <path fill-rule="evenodd" d="M9.383 3.076A1 1 0 0110 4v12a1 1 0 01-1.707.707L4.586 13H2a1 1 0 01-1-1V8a1 1 0 011-1h2.586l3.707-3.707a1 1 0 011.09-.217zM14.657 2.929a1 1 0 011.414 0A9.972 9.972 0 0119 10a9.972 9.972 0 01-2.929 7.071 1 1 0 01-1.414-1.414A7.971 7.971 0 0017 10c0-2.21-.894-4.208-2.343-5.657a1 1 0 010-1.414zm-2.829 2.828a1 1 0 011.415 0A5.983 5.983 0 0115 10a5.984 5.984 0 01-1.757 4.243 1 1 0 01-1.415-1.415A3.984 3.984 0 0013 10a3.983 3.983 0 00-1.172-2.828 1 1 0 010-1.415z" clip-rule="evenodd" />
-                                </svg>
+                                <Volume2 class="w-4 h-4" />
                             </button>
-                        {/if}
-                        <pre class="font-mono text-[15px] leading-relaxed text-zinc-300 mt-6 whitespace-pre-wrap"><code class="block">{puzzleType === 'keystone' ? currentPuzzle.code_with_blank : currentPuzzle.code}</code></pre>
-                    </div>
+                            <div class="font-display text-xl sm:text-2xl md:text-3xl font-bold text-[var(--text-primary)] leading-relaxed whitespace-pre-wrap px-6">
+                                {puzzleType === 'keystone' ? currentPuzzle.code_with_blank : currentPuzzle.code}
+                            </div>
+                        </div>
+                    {:else}
+                        <div class="bg-[#14141f] rounded-2xl p-6 overflow-x-auto border border-[var(--border-subtle)] relative">
+                            <div class="flex gap-1.5 mb-4 opacity-60">
+                                <div class="w-2.5 h-2.5 rounded-full bg-rose-500"></div>
+                                <div class="w-2.5 h-2.5 rounded-full bg-amber-400"></div>
+                                <div class="w-2.5 h-2.5 rounded-full bg-emerald-400"></div>
+                            </div>
+                            <pre class="font-mono-code text-sm md:text-[15px] leading-relaxed text-zinc-200 whitespace-pre-wrap"><code class="block">{puzzleType === 'keystone' ? currentPuzzle.code_with_blank : currentPuzzle.code}</code></pre>
+                        </div>
+                    {/if}
 
+                    <!-- Answer Area -->
                     {#if puzzleType === 'keystone'}
                         <div class="space-y-3">
                             <!-- svelte-ignore a11y_label_has_associated_control -->
-                            <label class="block text-xs font-bold uppercase tracking-wider text-zinc-500 ml-1">Fill in blank</label>
-                            <div class="flex gap-4">
-                                <input 
-                                    type="text" 
-                                    bind:value={answerInput} 
+                            <label class="block text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                                Fill in the blank
+                            </label>
+                            <div class="flex flex-col sm:flex-row gap-3">
+                                <input
+                                    type="text"
+                                    bind:value={answerInput}
                                     onkeydown={(e) => e.key === 'Enter' && checkKeystone()}
-                                    class="flex-1 bg-zinc-950 border border-zinc-700 text-zinc-100 rounded-xl px-4 py-3 font-mono focus:outline-none focus:border-yellow-300 transition-colors"
-                                    placeholder="Answer..."
+                                    class="pv-input flex-1 rounded-2xl px-4 py-3.5 font-mono-code text-base {feedbackState === 'wrong' ? 'pv-shake border-rose-400' : ''}"
+                                    placeholder="Type your answer..."
                                     autocomplete="off"
                                     spellcheck="false"
                                 />
-                                <button 
+                                <button
+                                    type="button"
                                     onclick={checkKeystone}
-                                    class="bg-yellow-300 hover:bg-yellow-400 text-zinc-900 font-bold px-8 py-3 rounded-xl transition-all shadow-lg hover:shadow-yellow-300/20 active:scale-95"
+                                    class="pv-btn-primary px-8 py-3.5 rounded-2xl text-sm"
                                 >
                                     Submit
                                 </button>
                             </div>
                         </div>
                     {:else if puzzleType === 'speedrun'}
-                        <div class="space-y-4">
-                            <p class="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-4 text-center">Select answer</p>
-                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                {#each options as opt}
-                                    <button 
+                        <div class="space-y-3">
+                            <p class="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)] text-center">
+                                Choose answer (or press 1–4)
+                            </p>
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                {#each options as opt, i}
+                                    {@const isSelected = selectedOption === opt}
+                                    {@const isRight = opt === currentPuzzle.correct_answer}
+                                    <button
+                                        type="button"
                                         onclick={() => checkSpeedrun(opt)}
-                                        class="text-left bg-zinc-800/50 hover:bg-zinc-800 border border-zinc-700 hover:border-yellow-300/50 text-zinc-200 rounded-xl p-4 transition-all hover:shadow-lg active:scale-[0.98]"
+                                        class="text-left rounded-2xl p-4 border transition-all flex items-center gap-3 {isSelected && feedbackState === 'correct'
+                                            ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300 success-pulse'
+                                            : isSelected && feedbackState === 'wrong'
+                                                ? 'bg-rose-500/20 border-rose-400 text-rose-300 pv-shake'
+                                                : feedbackState !== 'idle' && isRight
+                                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                                    : 'bg-[var(--bg-elevated)] hover:bg-[var(--bg-surface-hover)] border-[var(--border-subtle)] hover:border-[var(--accent-border)] text-[var(--text-primary)]'}"
                                     >
-                                        <span class="block text-[15px] leading-snug">{opt}</span>
+                                        <span class="w-6 h-6 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] font-mono-code font-bold text-[var(--text-muted)] flex items-center justify-center shrink-0">
+                                            {i + 1}
+                                        </span>
+                                        <span class="text-sm font-semibold leading-snug">{opt}</span>
                                     </button>
                                 {/each}
                             </div>
                         </div>
                     {/if}
 
-                    <div class="mt-8 flex justify-center">
-                        <button 
-                            onclick={nextPuzzle}
-                            class="text-sm font-medium text-zinc-500 hover:text-yellow-300/80 transition-colors"
+                    <div class="pt-2 flex items-center justify-between text-xs text-[var(--text-muted)]">
+                        <span>Solved this run: <strong class="text-[var(--text-primary)]">{solvedCount}</strong></span>
+                        <button
+                            type="button"
+                            onclick={() => { playTap(); nextPuzzle(); }}
+                            class="inline-flex items-center gap-1.5 font-semibold hover:text-[var(--accent)] transition-colors"
                         >
-                            Skip
+                            <span>Skip</span>
+                            <SkipForward class="w-3.5 h-3.5" />
                         </button>
                     </div>
                 </div>
             {:else}
-                <div class="text-center space-y-6">
-                    <p class="text-zinc-500 text-sm">No puzzles available.</p>
-                    <button 
-                        onclick={nextPuzzle}
-                        class="px-6 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-full transition-colors"
-                    >
-                        Retry
-                    </button>
+                <div class="pv-card rounded-3xl p-10 text-center space-y-5">
+                    <div class="w-14 h-14 mx-auto rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+                        <Sparkles class="w-7 h-7" />
+                    </div>
+                    <div class="space-y-1">
+                        <h3 class="font-display text-2xl font-bold text-[var(--text-primary)]">No AI puzzles queued yet</h3>
+                        <p class="text-sm text-[var(--text-muted)]">
+                            {isLanguageGame
+                                ? 'Switch to Instant Arcade to play right away, or check your AI engine in Settings.'
+                                : 'Start Ollama or select an active model in Settings to generate coding puzzles.'}
+                        </p>
+                    </div>
+                    <div class="flex flex-wrap items-center justify-center gap-3">
+                        {#if isLanguageGame}
+                            <button
+                                type="button"
+                                onclick={enableInstantMode}
+                                class="pv-btn-primary px-6 py-3 rounded-2xl text-sm inline-flex items-center gap-2"
+                            >
+                                <Zap class="w-4 h-4 fill-current" />
+                                <span>Launch Instant Arcade</span>
+                            </button>
+                        {/if}
+                        <button
+                            type="button"
+                            onclick={nextPuzzle}
+                            class="pv-btn-secondary px-5 py-3 rounded-2xl text-sm"
+                        >
+                            Retry AI Queue
+                        </button>
+                    </div>
                 </div>
             {/if}
         </div>
