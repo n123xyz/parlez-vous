@@ -28,6 +28,7 @@ DEST_DIR=$(dirname $(realpath ${BASH_SOURCE[0]}))
 
 for version in "${QNN_VERSIONS[@]}"; do
   echo "Copying libraries to ${DEST_DIR}/qualcomm_runtime_v${version}/${JNI_ARM64_DIR}/"
+  mkdir -p "${DEST_DIR}/qualcomm_runtime_v${version}/${JNI_ARM64_DIR}/"
 
   # libQnnHtp.so
   cp -rf "${SOURCE_DIR}/lib/aarch64-android/libQnnHtp.so" \
